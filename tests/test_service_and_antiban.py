@@ -1,0 +1,494 @@
+import hashlib
+import io
+import json
+import tempfile
+import threading
+import unittest
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import Mock, patch
+from urllib.request import Request, urlopen
+
+import requests
+from PIL import Image
+
+from archiver.browser import build_clean_user_agent, parse_cookie_header
+from archiver.config import DEFAULT_HOST, hash_password, verify_password
+from archiver.downloader import download_media, retry_media_rows
+from archiver.engine import trailing_archived_streak
+from archiver.errors import LoginRequiredError, risk_error_from_graphql_errors
+from archiver.notifier import build_webhook_payload
+from archiver.parser import DownloadReceipt, Media, Tweet
+from archiver.scheduler import ArchiverService, compute_next_run_time, is_in_quiet_hours
+from archiver.server import ArchiverHTTPServer
+from archiver.storage import (
+    ArchiveDatabase,
+    read_archive_authors,
+    read_archive_insights,
+    resolve_media_path,
+    save_post_metadata,
+    store_media_path,
+)
+
+
+class AntiBotAndStorageTests(unittest.TestCase):
+    def test_cookie_parser_strips_prefix_and_sets_httponly_per_cookie(self):
+        raw = "Cookie: auth_token=secret123; ct0=csrf456; twid=u%3D1\r\n"
+        cookies = {c["name"]: c for c in parse_cookie_header(raw)}
+        self.assertTrue(cookies["auth_token"]["httpOnly"])
+        self.assertEqual(cookies["auth_token"]["sameSite"], "None")
+        self.assertFalse(cookies["ct0"]["httpOnly"])
+        self.assertEqual(cookies["ct0"]["sameSite"], "Lax")
+        self.assertFalse(cookies["twid"]["httpOnly"])
+
+    def test_clean_user_agent_strips_headless_chrome_marker(self):
+        ua = build_clean_user_agent(
+            "msedge",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0",
+        )
+        self.assertNotIn("HeadlessChrome", ua)
+        self.assertIn("Chrome/158.0.0.0", ua)
+
+    def test_graphql_auth_error_codes_trigger_login_required(self):
+        self.assertIsInstance(risk_error_from_graphql_errors([{"code": 32}]), LoginRequiredError)
+        self.assertIsInstance(risk_error_from_graphql_errors([{"code": 239}]), LoginRequiredError)
+
+    def test_relative_media_path_storage_and_legacy_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "archive"
+            author_dir = root / "Author (@user)"
+            author_dir.mkdir(parents=True)
+            file_path = author_dir / "20261129_1_01.jpg"
+            file_path.write_bytes(b"img")
+
+            stored = store_media_path(root, file_path)
+            self.assertEqual(stored, "Author (@user)/20261129_1_01.jpg")
+            self.assertEqual(resolve_media_path(root, stored), file_path)
+
+            # Simulate moved archive with old drive absolute path in DB
+            legacy_abs = r"Z:\OldDrive\OldArchive\Author (@user)\20261129_1_01.jpg"
+            self.assertEqual(resolve_media_path(root, legacy_abs), file_path)
+
+    def test_save_post_metadata_preserves_legacy_tags_and_skips_redundant_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            tweet = Tweet("101", "42", "pub", "hello", "2026", "https://x.com/pub/status/101", (), "Pub")
+            meta_file = folder / "101.json"
+            meta_file.write_text(
+                json.dumps(
+                    {
+                        "post_id": "101",
+                        "author_id": "42",
+                        "author_handle": "pub",
+                        "text": "hello",
+                        "created_at": "2026",
+                        "post_url": "https://x.com/pub/status/101",
+                        "media": [],
+                        "author_name": "Pub",
+                        "archived_at": "2026-01-01T00:00:00+00:00",
+                        "legacy_tags": ["old_tag"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertFalse(save_post_metadata(tweet, folder))
+            updated_tweet = Tweet("101", "42", "pub", "edited", "2026", "https://x.com/pub/status/101", (), "Pub")
+            self.assertTrue(save_post_metadata(updated_tweet, folder))
+            loaded = json.loads(meta_file.read_text(encoding="utf-8"))
+            self.assertEqual(loaded["legacy_tags"], ["old_tag"])
+            self.assertEqual(loaded["text"], "edited")
+
+    def test_early_stop_trailing_streak_requires_done_files_and_no_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            db = ArchiveDatabase(output)
+            try:
+                tweets = []
+                for idx in range(1, 5):
+                    pid = str(idx)
+                    url = f"https://pbs.twimg.com/{pid}.jpg?name=orig"
+                    media = Media(url, "image", "jpg")
+                    t = Tweet(pid, "42", "pub", "txt", "", f"https://x.com/pub/status/{pid}", (media,))
+                    tweets.append(t)
+                    db.touch_post(t)
+                    target = output / "@pub" / f"{pid}_01.jpg"
+                    target.parent.mkdir(exist_ok=True)
+                    if idx >= 3:
+                        target.write_bytes(b"ok")
+                        db.record_media(pid, media, target, DownloadReceipt("h", 2, "image/jpeg"))
+                    else:
+                        db.record_media_failure(pid, media, target, "timeout")
+                # Posts 3 and 4 are done; post 2 failed -> trailing streak is 2
+                self.assertEqual(trailing_archived_streak(db, tweets), 2)
+            finally:
+                db.close()
+
+    def test_download_retries_transient_error_and_marks_404_gone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            target = output / "a.jpg"
+            bad_resp = Mock(status_code=503)
+            ok_resp = Mock()
+            ok_resp.raise_for_status = Mock()
+            ok_resp.headers = {"Content-Type": "image/jpeg", "Content-Length": "4"}
+            ok_resp.iter_content = Mock(return_value=[b"data"])
+            ok_cm = Mock(__enter__=Mock(return_value=ok_resp), __exit__=Mock(return_value=False))
+            bad_cm = Mock(
+                __enter__=Mock(side_effect=requests.HTTPError("503", response=bad_resp)),
+                __exit__=Mock(return_value=False),
+            )
+            session = Mock()
+            session.get = Mock(side_effect=[bad_cm, ok_cm])
+            with patch("archiver.downloader._sleep_cancelable"):
+                receipt = download_media(session, "https://pbs.twimg.com/a.jpg", target)
+            self.assertEqual(receipt.byte_size, 4)
+            self.assertEqual(session.get.call_count, 2)
+
+            db = ArchiveDatabase(output)
+            try:
+                t = Tweet("77", "42", "pub", "", "", "https://x.com/pub/status/77", ())
+                m = Media("https://pbs.twimg.com/gone.jpg", "image", "jpg")
+                db.touch_post(t)
+                db.record_media_failure("77", m, output / "gone.jpg", "prev")
+                resp_404 = Mock(status_code=404)
+                with (
+                    patch(
+                        "archiver.downloader.download_media",
+                        side_effect=requests.HTTPError("404", response=resp_404),
+                    ),
+                    patch("archiver.downloader._sleep_cancelable"),
+                ):
+                    ok, failed = retry_media_rows(
+                        db,
+                        requests.Session(),
+                        [{"post_id": "77", "source_url": m.source_url, "kind": "image", "target_path": "gone.jpg"}],
+                        lambda _: None,
+                    )
+                self.assertEqual((ok, failed), (0, 0))
+                state = db.connection.execute("SELECT state FROM media WHERE post_id='77'").fetchone()[0]
+                self.assertEqual(state, "gone")
+            finally:
+                db.close()
+
+
+class SchedulerAndWebhookTests(unittest.TestCase):
+    def test_lan_access_is_default_and_password_is_optional(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (
+                patch("archiver.config.APP_DIR", root),
+                patch("archiver.config.SETTINGS_PATH", root / "settings.json"),
+                patch("archiver.scheduler.APP_DIR", root),
+            ):
+                svc = ArchiverService(start_scheduler=False)
+                self.assertEqual(DEFAULT_HOST, "0.0.0.0")
+                self.assertEqual(svc.get_settings()["host"], DEFAULT_HOST)
+                saved = svc.update_user_settings({"access_password": "s3cret"})
+                self.assertTrue(saved["has_password"])
+                saved = svc.update_user_settings({"access_password": "__CLEAR__"})
+                self.assertFalse(saved["has_password"])
+
+    def test_legacy_localhost_setting_is_restored_to_lan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_path = root / "settings.json"
+            settings_path.write_text(json.dumps({"host": "127.0.0.1"}), encoding="utf-8")
+            with (
+                patch("archiver.config.APP_DIR", root),
+                patch("archiver.config.SETTINGS_PATH", settings_path),
+                patch("archiver.scheduler.APP_DIR", root),
+            ):
+                svc = ArchiverService(start_scheduler=False)
+                self.assertEqual(svc.get_settings()["host"], DEFAULT_HOST)
+
+    def test_quiet_hours_and_jitter_schedule(self):
+        self.assertTrue(is_in_quiet_hours(datetime(2026, 11, 29, 2, 30), "01:00", "08:00"))
+        self.assertFalse(is_in_quiet_hours(datetime(2026, 11, 29, 9, 0), "01:00", "08:00"))
+        self.assertTrue(is_in_quiet_hours(datetime(2026, 11, 29, 23, 30), "23:00", "07:00"))
+
+        with patch("archiver.scheduler.random.uniform", return_value=1.0), patch(
+            "archiver.scheduler.random.randint", return_value=10
+        ):
+            nxt = compute_next_run_time(
+                datetime(2026, 11, 29, 0, 30),
+                interval_minutes=90,
+                jitter_ratio=0.25,
+                quiet_enabled=True,
+                quiet_start="01:00",
+                quiet_end="08:00",
+            )
+            self.assertEqual(nxt, datetime(2026, 11, 29, 8, 10))
+
+    def test_webhook_payload_adapters(self):
+        feishu = build_webhook_payload(
+            "https://open.feishu.cn/open-apis/bot/v2/hook/abc",
+            event="risk_control",
+            title="告警",
+            message="触发429",
+        )
+        self.assertEqual(feishu["msg_type"], "text")
+        bark = build_webhook_payload(
+            "https://api.day.app/key123", event="risk_control", title="告警", message="触发429"
+        )
+        self.assertEqual(bark["title"], "告警")
+
+    def test_backend_risk_control_pauses_auto_without_ui_and_fires_webhook(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "settings.json"
+            app_dir = Path(tmp)
+            with (
+                patch("archiver.config.APP_DIR", app_dir),
+                patch("archiver.config.SETTINGS_PATH", settings_path),
+                patch("archiver.scheduler.APP_DIR", app_dir),
+                patch("archiver.scheduler.send_webhook_notification", return_value=(True, "ok")) as mock_hook,
+            ):
+                svc = ArchiverService(start_scheduler=False)
+                svc.update_user_settings(
+                    {
+                        "output_dir": str(app_dir),
+                        "username": "owner",
+                        "auto_enabled": True,
+                        "webhook_url": "https://example.invalid/hook",
+                        "webhook_events": ["risk_control"],
+                    }
+                )
+                svc._active_task = {"task_id": "1", "action": "sync", "label": "自动增量同步"}
+                svc._handle_task_completion(
+                    svc._active_task,
+                    {"type": "risk_control", "message": "X 接口返回 429"},
+                )
+                import time
+
+                time.sleep(0.15)
+                snap = svc.status_snapshot()
+                self.assertFalse(snap["auto_enabled"])
+                self.assertTrue(snap["risk_paused"])
+                self.assertIn("429", snap["risk_pause_reason"])
+                self.assertIsNone(svc.next_auto_run)
+                self.assertTrue(mock_hook.called)
+
+    def test_subprocess_timeout_triggers_force_kill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp)
+            settings_path = app_dir / "settings.json"
+            with (
+                patch("archiver.config.APP_DIR", app_dir),
+                patch("archiver.config.SETTINGS_PATH", settings_path),
+                patch("archiver.scheduler.APP_DIR", app_dir),
+                patch("archiver.scheduler.SUBPROCESS_GRACE_SECONDS", 0.05),
+                patch("archiver.scheduler.kill_process_tree") as mock_kill,
+            ):
+                svc = ArchiverService(start_scheduler=False)
+                svc._settings["run_timeout_seconds"] = 0.05
+
+                class FakeProc:
+                    pid = 43210
+                    stdin = io.StringIO()
+                    stdout = iter([])
+                    stderr = io.StringIO("")
+                    _poll = None
+
+                    def poll(self):
+                        return self._poll
+
+                    def wait(self):
+                        import time
+
+                        time.sleep(0.25)
+                        self._poll = 1
+                        return 1
+
+                with patch.object(svc, "_spawn_worker_process", return_value=FakeProc()):
+                    task = {"task_id": "t1", "action": "sync", "label": "测试超时"}
+                    svc._active_task = task
+                    svc._run_worker_subprocess(task, {}, app_dir / "cancel.flag")
+
+                self.assertTrue(mock_kill.called)
+                mock_kill.assert_called_with(43210)
+                self.assertEqual(svc._last_task_summary["outcome"], "error")
+                self.assertIn("超时", svc._last_task_summary["message"])
+
+
+class WebServerIntegrationTests(unittest.TestCase):
+    def test_http_server_auth_range_thumbnail_and_path_traversal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "archive"
+            author_dir = archive / "Test (@testuser)"
+            author_dir.mkdir(parents=True)
+            img_path = author_dir / "pic.jpg"
+            img = Image.new("RGB", (800, 600), color=(220, 100, 80))
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG")
+            img_path.write_bytes(buf.getvalue())
+
+            vid_path = author_dir / "clip.mp4"
+            vid_path.write_bytes(b"0123456789" * 10)
+
+            db = ArchiveDatabase(archive)
+            try:
+                t = Tweet("1", "99", "testuser", "caption", "2026", "https://x.com/testuser/status/1", (), "Test")
+                db.touch_post(t)
+                db.author_folder_for(t)
+                db.record_media("1", Media("https://pbs/pic.jpg", "image", "jpg"), img_path, DownloadReceipt("a", img_path.stat().st_size, "image/jpeg"))
+                db.record_media("1", Media("https://vid/clip.mp4", "video", "mp4"), vid_path, DownloadReceipt("b", 100, "video/mp4"))
+            finally:
+                db.close()
+
+            settings_path = root / "settings.json"
+            thumb_dir = root / "thumbs"
+            with (
+                patch("archiver.config.APP_DIR", root),
+                patch("archiver.config.SETTINGS_PATH", settings_path),
+                patch("archiver.config.THUMB_CACHE_DIR", thumb_dir),
+                patch("archiver.server.THUMB_CACHE_DIR", thumb_dir),
+                patch("archiver.scheduler.APP_DIR", root),
+            ):
+                pwd_hash = hash_password("s3cret")
+                settings_path.write_text(
+                    json.dumps({"output_dir": str(archive), "username": "testuser", "access_password_hash": pwd_hash}),
+                    encoding="utf-8",
+                )
+                self.assertTrue(verify_password("s3cret", pwd_hash))
+                svc = ArchiverService(start_scheduler=False)
+                server = ArchiverHTTPServer(("127.0.0.1", 0), svc)
+                port = server.server_address[1]
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    base = f"http://127.0.0.1:{port}"
+                    # Static index loads without auth
+                    with urlopen(f"{base}/") as resp:
+                        self.assertEqual(resp.status, 200)
+                        index_html = resp.read().decode("utf-8")
+                    self.assertIn("X 点赞媒体归档器", index_html)
+                    self.assertNotIn("set-lan-access", index_html)
+
+                    # C1
+                    r_icon = requests.get(f"{base}/favicon.ico", timeout=5)
+                    self.assertEqual(r_icon.status_code, 200)
+                    self.assertEqual(r_icon.headers["Content-Type"], "image/x-icon")
+                    self.assertEqual(r_icon.headers["Cache-Control"], "no-cache")
+                    self.assertGreater(len(r_icon.content), 0)
+
+                    # Protected API returns 401 without session
+                    r_unauth = requests.get(f"{base}/api/status", timeout=5)
+                    self.assertEqual(r_unauth.status_code, 401)
+
+                    # Login sets HttpOnly cookie
+                    client = requests.Session()
+                    r_login = client.post(f"{base}/api/auth/login", json={"password": "s3cret"}, timeout=5)
+                    self.assertEqual(r_login.status_code, 200)
+
+                    # Authors API, star toggle & detail API
+                    r_authors = client.get(f"{base}/api/authors", timeout=5)
+                    self.assertEqual(r_authors.status_code, 200)
+                    self.assertEqual(r_authors.json()["total"], 1)
+
+                    r_star = client.put(f"{base}/api/authors/99/star", json={"starred": True}, timeout=5)
+                    self.assertEqual(r_star.status_code, 200)
+                    self.assertTrue(r_star.json()["is_starred"])
+                    r_starred = client.get(f"{base}/api/authors?starred_only=1", timeout=5).json()
+                    self.assertEqual(r_starred["total"], 1)
+                    self.assertEqual(r_starred["starred_total"], 1)
+                    self.assertTrue(r_starred["authors"][0]["covers"])
+
+                    r_unstar = client.put(f"{base}/api/authors/99/star", json={"starred": False}, timeout=5)
+                    self.assertEqual(r_unstar.status_code, 200)
+                    self.assertEqual(client.get(f"{base}/api/authors?starred_only=1", timeout=5).json()["total"], 0)
+
+                    # Thumbnail generation
+                    r_thumb = client.get(
+                        f"{base}/media/thumb",
+                        params={"path": "Test (@testuser)/pic.jpg"},
+                        timeout=5,
+                    )
+                    self.assertEqual(r_thumb.status_code, 200)
+                    self.assertEqual(r_thumb.headers["Content-Type"], "image/jpeg")
+
+                    # Video Range 206 streaming
+                    r_range = client.get(
+                        f"{base}/media/file",
+                        params={"path": "Test (@testuser)/clip.mp4"},
+                        headers={"Range": "bytes=10-19"},
+                        timeout=5,
+                    )
+                    self.assertEqual(r_range.status_code, 206)
+                    self.assertEqual(r_range.headers["Content-Range"], "bytes 10-19/100")
+                    self.assertEqual(r_range.content, b"0123456789")
+
+                    # Path traversal blocked
+                    r_trav = client.get(
+                        f"{base}/media/file",
+                        params={"path": "../../settings.json"},
+                        timeout=5,
+                    )
+                    self.assertEqual(r_trav.status_code, 403)
+                finally:
+                    svc.stop()
+                    server.shutdown()
+                    server.server_close()
+
+
+class AuthorGalleryFeatureTests(unittest.TestCase):
+    def test_author_starring_random_seed_and_indexes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            db = ArchiveDatabase(output)
+            try:
+                for idx in range(1, 31):
+                    aid = str(1000000000000000000 + idx * 7919)
+                    t = Tweet(
+                        str(idx),
+                        aid,
+                        f"user_{idx:02d}",
+                        "hi",
+                        "2026",
+                        f"https://x.com/user_{idx:02d}/status/{idx}",
+                        (),
+                        f"User {idx:02d}",
+                    )
+                    db.touch_post(t)
+                    db.author_folder_for(t)
+                indexes = {
+                    row[1]
+                    for row in db.connection.execute(
+                        "SELECT type, name FROM sqlite_master WHERE type='index'"
+                    ).fetchall()
+                }
+                self.assertLessEqual(
+                    {"idx_posts_author_id", "idx_media_post_state_dl", "idx_authors_starred_seen"},
+                    indexes,
+                )
+                self.assertTrue(db.set_author_starred(str(1000000000000000000 + 5 * 7919), True))
+                self.assertFalse(db.set_author_starred("nonexistent", True))
+            finally:
+                db.close()
+
+            # Starred-first & starred-only
+            starred_first = read_archive_authors(output, sort="starred", limit=10)
+            self.assertEqual(starred_first["starred_total"], 1)
+            self.assertEqual(starred_first["authors"][0]["author_handle"], "user_05")
+            only_starred = read_archive_authors(output, starred_only=True, limit=10)
+            self.assertEqual(only_starred["total"], 1)
+
+            # Random pagination with same seed is deterministic and disjoint
+            p1 = read_archive_authors(output, sort="random", seed=12345, limit=15, offset=0)
+            p2 = read_archive_authors(output, sort="random", seed=12345, limit=15, offset=15)
+            ids1 = [a["author_id"] for a in p1["authors"]]
+            ids2 = [a["author_id"] for a in p2["authors"]]
+            self.assertEqual(len(ids1), 15)
+            self.assertEqual(len(ids2), 15)
+            self.assertEqual(len(set(ids1) | set(ids2)), 30)
+
+            p1_other = read_archive_authors(output, sort="random", seed=99999, limit=15, offset=0)
+            self.assertNotEqual(ids1, [a["author_id"] for a in p1_other["authors"]])
+
+            # Insights without authors skips author aggregation
+            insights = read_archive_insights(output, include_authors=False)
+            self.assertTrue(insights["available"])
+            self.assertEqual(insights["authors"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

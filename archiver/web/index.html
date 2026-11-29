@@ -1,0 +1,446 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>X 点赞媒体归档器 · 画廊控制台</title>
+  <link rel="icon" href="/favicon.ico?v=20261129" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="auth-overlay" class="overlay hidden">
+    <div class="auth-card">
+      <div class="brand-badge">XLA · GALLERY</div>
+      <h1>访问受保护的控制台</h1>
+      <p class="muted">此后台运行于局域网，请输入访问密码以管理归档与浏览媒体。</p>
+      <form id="auth-form">
+        <input id="auth-password-input" type="password" placeholder="输入访问密码" autocomplete="current-password" required />
+        <div id="auth-error" class="form-error hidden"></div>
+        <button type="submit" class="btn btn-primary full-width">解锁进入</button>
+      </form>
+    </div>
+  </div>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <img src="/favicon.ico?v=20261129" alt="logo" class="brand-icon" />
+        <div>
+          <div class="brand-title">X 点赞媒体归档器</div>
+          <div class="brand-sub">后台常驻服务 · 媒体画廊</div>
+        </div>
+      </div>
+
+      <nav class="nav-pills" role="tablist">
+        <button class="nav-pill active" data-view="sync">同步台</button>
+        <button class="nav-pill" data-view="authors">画廊</button>
+        <button class="nav-pill" data-view="runs">运行记录</button>
+        <button class="nav-pill" data-view="maintenance">维护中心</button>
+      </nav>
+
+      <div class="topbar-right">
+        <span id="header-session-badge" class="pill pill-muted">检测中…</span>
+        <span id="header-auto-badge" class="pill pill-muted">手动模式</span>
+        <button id="logout-btn" class="btn btn-ghost btn-sm hidden">退出登录</button>
+      </div>
+    </div>
+
+    <div id="status-strip" class="status-strip">
+      <div class="status-strip-inner">
+        <span id="status-dot" class="dot dot-idle"></span>
+        <span id="status-title" class="status-title">准备就绪</span>
+        <span id="status-detail" class="status-detail">后台服务正在运行</span>
+        <span id="status-next" class="status-next"></span>
+      </div>
+    </div>
+
+    <div id="risk-banner" class="risk-banner hidden">
+      <div class="risk-banner-inner">
+        <div class="risk-banner-text">
+          <strong>风控熔断 · 自动同步已暂停</strong>
+          <span id="risk-banner-reason"></span>
+        </div>
+        <div class="risk-banner-actions">
+          <button id="risk-import-btn" class="btn btn-primary btn-sm">重新导入 Cookie</button>
+          <button id="risk-clear-btn" class="btn btn-ghost btn-sm">解除告警</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- 同步台 -->
+    <section id="view-sync" class="view active">
+      <div class="sync-grid">
+        <div class="sync-left">
+          <div class="hero-card">
+            <div class="eyebrow">ANTIBAN · INCREMENTAL ENGINE</div>
+            <h2>把喜欢收进自己的画廊。</h2>
+            <p class="hero-desc">
+              日常同步采用随机抖动与连续旧帖早停，无新点赞时仅发 1 次请求、零翻页；深度补扫可穿透断层或补全历史。
+            </p>
+            <div class="hero-actions">
+              <button id="btn-sync-inc" class="btn btn-primary">日常增量同步</button>
+              <button id="btn-sync-deep" class="btn btn-secondary">深度补扫…</button>
+              <button id="btn-cancel-task" class="btn btn-danger-outline" disabled>取消任务</button>
+            </div>
+          </div>
+
+          <div class="panel log-panel">
+            <div class="panel-head">
+              <h3>实时运行动态</h3>
+              <div class="panel-head-actions">
+                <label class="checkbox-inline">
+                  <input type="checkbox" id="log-autoscroll" checked />
+                  <span>自动滚底</span>
+                </label>
+                <span id="sse-indicator" class="pill pill-ok">实时连接</span>
+              </div>
+            </div>
+            <pre id="log-terminal" class="log-terminal"></pre>
+          </div>
+        </div>
+
+        <div class="sync-right">
+          <form id="settings-form" class="panel settings-panel">
+            <div class="panel-head">
+              <h3>服务与反爬策略</h3>
+              <button type="submit" class="btn btn-primary btn-sm">保存全部设置</button>
+            </div>
+
+            <div class="settings-section">
+              <div class="section-label">01 · 归档目录与账号</div>
+              <label class="field">
+                <span>本地归档目录</span>
+                <input id="set-output-dir" type="text" placeholder="例如 D:\X-Likes" />
+              </label>
+              <div class="field-row">
+                <label class="field flex-1">
+                  <span>X 用户名（不带 @）</span>
+                  <input id="set-username" type="text" placeholder="例如 your_handle" />
+                </label>
+                <div class="field-btn-group">
+                  <button type="button" id="btn-open-cookie-modal" class="btn btn-blue">导入 Cookie</button>
+                  <button type="button" id="btn-clear-session" class="btn btn-ghost">清除会话</button>
+                </div>
+              </div>
+              <div class="field-row">
+                <label class="field flex-1">
+                  <span>单次扫描帖子上限（0 = 全量）</span>
+                  <input id="set-max-posts" type="number" min="0" step="1" />
+                </label>
+                <label class="field flex-1">
+                  <span>增量早停阈值（连续旧帖数）</span>
+                  <input id="set-early-stop" type="number" min="0" max="200" step="1" />
+                </label>
+              </div>
+            </div>
+
+            <div class="settings-section">
+              <div class="section-label">02 · 自动调度与夜间静默</div>
+              <div class="switch-row">
+                <div>
+                  <div class="switch-title">开启后台定时增量同步</div>
+                  <div class="switch-sub">结合 ± 随机抖动，避免机械固定周期触发 X 风控</div>
+                </div>
+                <label class="switch">
+                  <input id="set-auto-enabled" type="checkbox" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+              <div class="field-row">
+                <label class="field flex-1">
+                  <span>基准同步间隔</span>
+                  <select id="set-interval">
+                    <option value="60">每 1 小时</option>
+                    <option value="90">每 1.5 小时（推荐）</option>
+                    <option value="120">每 2 小时</option>
+                    <option value="180">每 3 小时</option>
+                    <option value="360">每 6 小时</option>
+                  </select>
+                </label>
+                <label class="field flex-1">
+                  <span>周期随机抖动幅度</span>
+                  <select id="set-jitter">
+                    <option value="0">不抖动 (0%)</option>
+                    <option value="0.15">±15%</option>
+                    <option value="0.25">±25%（推荐）</option>
+                    <option value="0.35">±35%</option>
+                  </select>
+                </label>
+              </div>
+              <div class="switch-row">
+                <div>
+                  <div class="switch-title">夜间静默时段暂停自动请求</div>
+                  <div class="switch-sub">落在静默窗口内的计划会自动顺延到窗口结束</div>
+                </div>
+                <label class="switch">
+                  <input id="set-quiet-enabled" type="checkbox" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+              <div class="field-row">
+                <label class="field flex-1">
+                  <span>静默开始时间</span>
+                  <input id="set-quiet-start" type="time" />
+                </label>
+                <label class="field flex-1">
+                  <span>静默结束时间</span>
+                  <input id="set-quiet-end" type="time" />
+                </label>
+              </div>
+            </div>
+
+            <div class="settings-section">
+              <div class="section-label">03 · 代理、Webhook 告警与访问密码</div>
+              <div class="field-row">
+                <label class="field flex-1">
+                  <span>可选网络代理（留空跟随系统）</span>
+                  <input id="set-proxy" type="text" placeholder="例如 http://127.0.0.1:7890" />
+                </label>
+                <label class="field w-140">
+                  <span>单轮超时（秒）</span>
+                  <input id="set-timeout" type="number" min="120" step="60" />
+                </label>
+              </div>
+              <div class="field-row">
+                <label class="field flex-1">
+                  <span>通用 Webhook 通知 URL（飞书 / 钉钉 / 企业微信 / Bark / Discord）</span>
+                  <input id="set-webhook" type="url" placeholder="https://..." />
+                </label>
+                <div class="field-btn-group">
+                  <button type="button" id="btn-test-webhook" class="btn btn-ghost">测试推送</button>
+                </div>
+              </div>
+              <div class="field-row">
+                <label class="field flex-1">
+                  <span>局域网访问密码（留空不改；输入新密码保存即生效）</span>
+                  <input id="set-password" type="password" placeholder="输入新密码设置/修改" autocomplete="new-password" />
+                </label>
+                <div class="field-btn-group">
+                  <button type="button" id="btn-clear-password" class="btn btn-ghost">移除密码</button>
+                </div>
+              </div>
+            </div>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- 画廊 -->
+    <section id="view-authors" class="view hidden">
+      <div id="authors-list-view">
+        <div class="toolbar">
+          <div>
+            <div class="eyebrow">MEDIA GALLERY</div>
+            <h2>画廊</h2>
+          </div>
+          <div class="toolbar-controls">
+            <input id="author-search" type="search" class="search-input" placeholder="搜索作者昵称、备注、@用户名或 ID…" />
+            <button id="btn-starred-filter" class="btn btn-ghost btn-sm" title="仅显示已星标的作者">☆ 仅看星标 (0)</button>
+            <select id="author-sort" class="select-sm">
+              <option value="starred">星标优先</option>
+              <option value="recent" selected>按最近归档</option>
+              <option value="media">按媒体数量</option>
+              <option value="posts">按帖子数量</option>
+              <option value="oldest">按最早归档</option>
+              <option value="random">随机漫步</option>
+            </select>
+            <button id="btn-random-shuffle" class="btn btn-secondary btn-sm" title="随机探索长尾作者">随机换一批</button>
+            <span id="author-total-pill" class="pill pill-muted">0 位作者</span>
+            <button id="btn-refresh-authors" class="btn btn-ghost btn-sm">刷新</button>
+          </div>
+        </div>
+
+        <div class="authors-jumpbar">
+          <div id="authors-range-info" class="small muted">第 1 页</div>
+          <div class="authors-jump-controls">
+            <form id="authors-jump-form" class="jump-form">
+              <span class="small muted">跳至第</span>
+              <input id="authors-jump-input" type="number" min="1" step="1" class="jump-input" placeholder="页码" />
+              <span class="small muted">页</span>
+              <button type="submit" class="btn btn-ghost btn-sm">跳转</button>
+            </form>
+            <button id="btn-authors-top" type="button" class="btn btn-ghost btn-sm">↑ 回到顶部</button>
+          </div>
+        </div>
+
+        <div id="authors-prev-wrap" class="authors-prev-wrap hidden">
+          <button id="btn-authors-prev" class="btn btn-ghost btn-sm">↑ 加载上一页</button>
+        </div>
+        <div id="authors-grid" class="authors-grid"></div>
+        <div id="authors-stream-footer" class="stream-footer">
+          <div id="authors-sentinel" class="sentinel"></div>
+          <button id="btn-authors-more" class="btn btn-ghost btn-sm hidden">继续加载下一批</button>
+          <div id="authors-stream-status" class="small muted"></div>
+        </div>
+      </div>
+
+      <div id="author-detail-view" class="hidden">
+        <div class="toolbar">
+          <div class="author-detail-head">
+            <button id="btn-back-authors" class="btn btn-ghost btn-sm">← 返回作者列表</button>
+            <div>
+              <h2 id="detail-author-title">作者</h2>
+              <div id="detail-author-sub" class="muted"></div>
+            </div>
+          </div>
+          <div class="toolbar-controls">
+            <div class="seg-group" id="detail-kind-filter">
+              <button class="seg active" data-kind="">全部</button>
+              <button class="seg" data-kind="image">图片</button>
+              <button class="seg" data-kind="video">视频</button>
+            </div>
+            <button id="btn-star-author" class="btn btn-ghost btn-sm">☆ 星标作者</button>
+            <button id="btn-edit-alias" class="btn btn-ghost btn-sm">编辑备注</button>
+          </div>
+        </div>
+        <div class="authors-jumpbar detail-jumpbar">
+          <div id="detail-range-info" class="small muted">第 1 页</div>
+          <div class="authors-jump-controls">
+            <form id="detail-jump-form" class="jump-form">
+              <span class="small muted">跳至第</span>
+              <input id="detail-jump-input" type="number" min="1" step="1" class="jump-input" placeholder="页码" />
+              <span class="small muted">页</span>
+              <button type="submit" class="btn btn-ghost btn-sm">跳转</button>
+            </form>
+            <button id="btn-detail-top" type="button" class="btn btn-ghost btn-sm">↑ 回到顶部</button>
+          </div>
+        </div>
+        <div id="detail-prev-wrap" class="authors-prev-wrap hidden">
+          <button id="btn-detail-prev" class="btn btn-ghost btn-sm">↑ 加载上一页</button>
+        </div>
+        <div id="detail-media-grid" class="media-grid"></div>
+        <div id="detail-stream-footer" class="stream-footer">
+          <div id="detail-sentinel" class="sentinel"></div>
+          <button id="btn-detail-more" class="btn btn-ghost btn-sm hidden">继续加载下一批</button>
+          <div id="detail-stream-status" class="small muted"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 运行记录 -->
+    <section id="view-runs" class="view hidden">
+      <div class="toolbar">
+        <div>
+          <div class="eyebrow">AUDIT LOG</div>
+          <h2>运行记录</h2>
+        </div>
+        <button id="btn-refresh-runs" class="btn btn-ghost btn-sm">刷新</button>
+      </div>
+      <div id="runs-stats" class="stats-grid"></div>
+      <div class="panel">
+        <div id="runs-list" class="runs-list"></div>
+      </div>
+    </section>
+
+    <!-- 维护中心 -->
+    <section id="view-maintenance" class="view hidden">
+      <div class="toolbar">
+        <div>
+          <div class="eyebrow">ARCHIVE MAINTENANCE</div>
+          <h2>维护中心</h2>
+        </div>
+      </div>
+      <div class="maint-grid">
+        <div class="panel">
+          <div class="panel-head">
+            <h3>失败与失效项</h3>
+            <div class="panel-head-actions">
+              <div class="seg-group" id="fail-state-filter">
+                <button class="seg active" data-state="failed">可重试失败</button>
+                <button class="seg" data-state="gone">永久失效 404</button>
+                <button class="seg" data-state="all">全部</button>
+              </div>
+              <button id="btn-retry-failed" class="btn btn-primary btn-sm">重试失败项</button>
+            </div>
+          </div>
+          <div id="failures-list" class="failures-list"></div>
+          <div id="failures-pager" class="pager"></div>
+        </div>
+
+        <div class="maint-side">
+          <div class="panel">
+            <div class="panel-head">
+              <h3>数据库备份与恢复</h3>
+              <button id="btn-backup-db" class="btn btn-secondary btn-sm">立即备份</button>
+            </div>
+            <p class="muted small">仅备份 SQLite 去重索引，保留最近 10 份；恢复会自动创建恢复前保护快照。</p>
+            <div id="backups-list" class="backups-list"></div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <h3>离线 SHA-256 完整性校验</h3>
+              <button id="btn-verify-db" class="btn btn-blue btn-sm">开始校验</button>
+            </div>
+            <p class="muted small">逐个核对磁盘媒体文件与数据库记录的哈希值，不访问 X。</p>
+            <div id="verify-summary" class="verify-summary muted">尚未校验过本地归档。</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- 导入 Cookie 弹窗 -->
+  <div id="cookie-modal" class="overlay hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>粘贴浏览器 Cookie 导入登录</h3>
+        <button class="icon-btn" data-close-modal="cookie-modal">✕</button>
+      </div>
+      <ol class="steps-list">
+        <li>在常用浏览器（Chrome / Edge）打开 <code>x.com</code> 并确认已登录目标账号。</li>
+        <li>按 <kbd>F12</kbd> 打开开发者工具 → 切换到「网络 / Network」页签并刷新页面。</li>
+        <li>点击任意一个 <code>x.com</code> 请求，在请求标头（Request Headers）里找到 <code>Cookie:</code>。</li>
+        <li>复制整段 Cookie 值（包含 <code>auth_token=</code> 与 <code>ct0=</code>）粘贴到下方：</li>
+      </ol>
+      <textarea id="cookie-textarea" rows="6" placeholder="auth_token=...; ct0=...; ..."></textarea>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" data-close-modal="cookie-modal">取消</button>
+        <button type="button" id="btn-submit-cookie" class="btn btn-primary">验证并导入</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 深度补扫弹窗 -->
+  <div id="deep-sync-modal" class="overlay hidden">
+    <div class="modal-card modal-sm">
+      <div class="modal-head">
+        <h3>深度补扫配置</h3>
+        <button class="icon-btn" data-close-modal="deep-sync-modal">✕</button>
+      </div>
+      <p class="muted small">深度补扫将跳过“连续旧帖早停”，用于补抓早期遗漏或历史迁移。</p>
+      <label class="field">
+        <span>本次扫描帖子数上限（0 = 一直滚到底部）</span>
+        <input id="deep-max-posts" type="number" min="0" value="300" />
+      </label>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" data-close-modal="deep-sync-modal">取消</button>
+        <button type="button" id="btn-start-deep-sync" class="btn btn-primary">开始深度补扫</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 全屏媒体灯箱 -->
+  <div id="lightbox" class="lightbox hidden">
+    <button id="lb-close" class="lb-close" title="关闭 (Esc)">✕</button>
+    <button id="lb-prev" class="lb-nav lb-prev" title="上一张 (←)">‹</button>
+    <div class="lb-stage" id="lb-stage"></div>
+    <button id="lb-next" class="lb-nav lb-next" title="下一张 (→)">›</button>
+    <div class="lb-meta">
+      <div class="lb-meta-main">
+        <div id="lb-text" class="lb-text"></div>
+        <div id="lb-sub" class="lb-sub muted"></div>
+      </div>
+      <div class="lb-meta-actions">
+        <a id="lb-x-link" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-ghost btn-sm">在 X 查看原帖 ↗</a>
+        <a id="lb-raw-link" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-primary btn-sm">打开原文件</a>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

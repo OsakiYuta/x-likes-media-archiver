@@ -1,0 +1,643 @@
+"""Local/LAN HTTP server, SSE log stream, Range media streaming, and thumbnail cache."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import mimetypes
+import queue
+import re
+import secrets
+import sys
+import time
+from http import cookies as http_cookies
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from PIL import Image, ImageOps
+
+from archiver.config import THUMB_CACHE_DIR, verify_password
+from archiver.notifier import send_webhook_notification
+from archiver.scheduler import ArchiverService
+from archiver.storage import (
+    ArchiveDatabase,
+    backup_dir_for,
+    list_backups,
+    read_archive_authors,
+    read_archive_failures,
+    read_archive_insights,
+    read_author_detail,
+    read_recent_runs,
+)
+
+SESSION_COOKIE_NAME = "xla_session"
+SESSION_MAX_AGE_SECONDS = 30 * 24 * 3600
+
+
+def resolve_web_root() -> Path:
+    """Locate static web UI assets in both source and PyInstaller frozen layouts."""
+    candidates = [
+        Path(__file__).resolve().parent / "web",
+        Path(sys.executable).resolve().parent / "archiver" / "web",
+    ]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "archiver" / "web")
+    for path in candidates:
+        if (path / "index.html").is_file():
+            return path
+    return candidates[0]
+
+
+def _guess_mime_type(path: Path) -> str:
+    ext = path.suffix.lower()
+    explicit = {
+        ".html": "text/html; charset=utf-8",
+        ".css": "text/css; charset=utf-8",
+        ".js": "application/javascript; charset=utf-8",
+        ".json": "application/json; charset=utf-8",
+        ".svg": "image/svg+xml",
+        ".ico": "image/x-icon",
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+        ".gif": "image/gif",
+        ".mp4": "video/mp4",
+        ".mov": "video/quicktime",
+    }
+    if ext in explicit:
+        return explicit[ext]
+    guessed, _ = mimetypes.guess_type(path.name)
+    return guessed or "application/octet-stream"
+
+
+def _parse_range_header(header_value: str, total_size: int) -> tuple[int, int] | None:
+    """Parse a single HTTP Byte Range header; return (start, end) inclusive or None if invalid."""
+    match = re.fullmatch(r"bytes=(\d*)-(\d*)", header_value.strip())
+    if not match:
+        return None
+    start_str, end_str = match.group(1), match.group(2)
+    if not start_str and not end_str:
+        return None
+    if not start_str:
+        suffix_len = int(end_str)
+        if suffix_len <= 0:
+            return None
+        start = max(0, total_size - suffix_len)
+        end = total_size - 1
+        return start, end
+    start = int(start_str)
+    end = int(end_str) if end_str else total_size - 1
+    if start >= total_size or start > end:
+        return None
+    return start, min(end, total_size - 1)
+
+
+def _get_or_create_thumbnail(file_path: Path, rel_path: str) -> Path | None:
+    """Generate and cache a 440px thumbnail for image files."""
+    if file_path.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp", ".gif"}:
+        return None
+    stat = file_path.stat()
+    cache_key = hashlib.sha1(
+        f"{rel_path}:{stat.st_mtime_ns}:{stat.st_size}".encode("utf-8")
+    ).hexdigest()
+    THUMB_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cached = THUMB_CACHE_DIR / f"{cache_key}.jpg"
+    if cached.is_file():
+        return cached
+    try:
+        with Image.open(file_path) as img:
+            img = ImageOps.exif_transpose(img)
+            if img.mode not in ("RGB", "L"):
+                img = img.convert("RGB")
+            elif img.mode == "L":
+                img = img.convert("RGB")
+            img.thumbnail((440, 440), Image.Resampling.LANCZOS)
+            temp = cached.with_suffix(".jpg.tmp")
+            img.save(temp, format="JPEG", quality=84, optimize=True)
+            temp.replace(cached)
+        return cached
+    except Exception:
+        return None
+
+
+class ArchiverHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, server_address: tuple[str, int], service: ArchiverService):
+        self.service = service
+        self.web_root = resolve_web_root()
+        self.session_secret = secrets.token_bytes(32)
+        super().__init__(server_address, ArchiverRequestHandler)
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
+
+    def issue_session_token(self, password_hash: str) -> str:
+        issued = str(int(time.time()))
+        msg = f"{issued}:{password_hash}".encode("utf-8")
+        sig = hmac.new(self.session_secret, msg, "sha256").hexdigest()
+        return f"{issued}.{sig}"
+
+    def verify_session_token(self, token: str, password_hash: str) -> bool:
+        if not password_hash:
+            return True
+        if not token or "." not in token:
+            return False
+        issued_str, sig = token.split(".", 1)
+        if not issued_str.isdigit():
+            return False
+        if time.time() - int(issued_str) > SESSION_MAX_AGE_SECONDS:
+            return False
+        msg = f"{issued_str}:{password_hash}".encode("utf-8")
+        expected = hmac.new(self.session_secret, msg, "sha256").hexdigest()
+        return hmac.compare_digest(sig, expected)
+
+
+class ArchiverRequestHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server: ArchiverHTTPServer  # type: ignore[assignment]
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+    def _send_json(self, status: int, payload: Any, *, extra_headers: dict[str, str] | None = None) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_bytes(self, status: int, content_type: str, data: bytes, *, cache: str = "no-cache") -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", cache)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _read_json_body(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length > 8 * 1024 * 1024:
+            raise ValueError("请求体过大")
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        if not raw.strip():
+            return {}
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("JSON 请求体必须是对象")
+        return data
+
+    def _password_hash(self) -> str:
+        return self.server.service.get_password_hash()
+
+    def _is_authenticated(self) -> bool:
+        password_hash = self._password_hash()
+        if not password_hash:
+            return True
+        cookie_header = self.headers.get("Cookie", "")
+        if not cookie_header:
+            return False
+        parsed = http_cookies.SimpleCookie()
+        try:
+            parsed.load(cookie_header)
+        except Exception:
+            return False
+        morsel = parsed.get(SESSION_COOKIE_NAME)
+        if morsel is None:
+            return False
+        return self.server.verify_session_token(morsel.value, password_hash)
+
+    def _require_auth(self) -> bool:
+        if self._is_authenticated():
+            return True
+        self._send_json(401, {"error": "需要访问密码，请先登录。"})
+        return False
+
+    def _output_dir(self) -> Path | None:
+        settings = self.server.service.get_settings()
+        text = str(settings.get("output_dir") or "").strip()
+        return Path(text) if text else None
+
+    def _safe_media_target(self, rel_path: str) -> Path | None:
+        output_dir = self._output_dir()
+        if output_dir is None or not rel_path:
+            return None
+        base = output_dir.resolve()
+        candidate = (base / Path(unquote(rel_path))).resolve()
+        try:
+            candidate.relative_to(base)
+        except ValueError:
+            return None
+        return candidate
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urlsplit(self.path)
+        path = parsed.path
+        query = parse_qs(parsed.query)
+
+        # Public static routes & auth status
+        if path in {"/", "/index.html"}:
+            return self._serve_static("index.html")
+        if path in {"/styles.css", "/app.js", "/favicon.ico"}:
+            return self._serve_static(path.lstrip("/"))
+        if path == "/api/auth/status":
+            pwd_hash = self._password_hash()
+            return self._send_json(
+                200,
+                {
+                    "password_required": bool(pwd_hash),
+                    "authenticated": self._is_authenticated(),
+                },
+            )
+
+        if not self._require_auth():
+            return
+
+        if path == "/api/status":
+            return self._send_json(200, self.server.service.status_snapshot())
+
+        if path == "/api/settings":
+            return self._send_json(200, self.server.service.get_settings())
+
+        if path == "/api/events":
+            return self._handle_sse()
+
+        if path == "/api/authors":
+            output = self._output_dir()
+            if output is None:
+                return self._send_json(200, {"available": False, "total": 0, "starred_total": 0, "authors": []})
+            q_text = query.get("q", [""])[0]
+            sort = query.get("sort", ["recent"])[0]
+            starred_only = query.get("starred_only", ["0"])[0].lower() in {"1", "true", "yes"}
+            seed_raw = query.get("seed", [""])[0]
+            seed = int(seed_raw) if seed_raw.lstrip("-").isdigit() else None
+            limit = min(200, max(1, int(query.get("limit", ["36"])[0])))
+            offset = max(0, int(query.get("offset", ["0"])[0]))
+            return self._send_json(
+                200,
+                read_archive_authors(
+                    output,
+                    query=q_text,
+                    sort=sort,
+                    starred_only=starred_only,
+                    seed=seed,
+                    limit=limit,
+                    offset=offset,
+                    include_covers=True,
+                ),
+            )
+
+        if path.startswith("/api/authors/"):
+            author_id = unquote(path[len("/api/authors/") :]).strip("/")
+            if not author_id or "/" in author_id:
+                return self._send_json(404, {"error": "无效的作者路径"})
+            output = self._output_dir()
+            if output is None:
+                return self._send_json(404, {"error": "尚未配置归档目录"})
+            kind = query.get("kind", [""])[0] or None
+            limit = min(200, max(1, int(query.get("limit", ["60"])[0])))
+            offset = max(0, int(query.get("offset", ["0"])[0]))
+            try:
+                detail = read_author_detail(output, author_id, kind=kind, limit=limit, offset=offset)
+            except ValueError as exc:
+                return self._send_json(400, {"error": str(exc)})
+            if not detail.get("found"):
+                return self._send_json(404, {"error": "找不到该作者"})
+            return self._send_json(200, detail)
+
+        if path == "/api/runs":
+            output = self._output_dir()
+            if output is None:
+                return self._send_json(200, {"available": False, "runs": [], "summary": {}})
+            insights = read_archive_insights(output)
+            runs = read_recent_runs(output, limit=40)
+            return self._send_json(
+                200,
+                {
+                    "available": bool(insights.get("available")),
+                    "summary": insights.get("summary", {}),
+                    "media_done": insights.get("media_done", 0),
+                    "gone_count": insights.get("gone_count", 0),
+                    "failed_count": insights.get("failed_count", 0),
+                    "runs": runs,
+                },
+            )
+
+        if path == "/api/failures":
+            output = self._output_dir()
+            if output is None:
+                return self._send_json(200, {"available": False, "total": 0, "failed": []})
+            state = query.get("state", ["failed"])[0]
+            kind = query.get("kind", [""])[0] or None
+            limit = min(200, max(1, int(query.get("limit", ["60"])[0])))
+            offset = max(0, int(query.get("offset", ["0"])[0]))
+            try:
+                return self._send_json(
+                    200,
+                    read_archive_failures(output, state=state, kind=kind, limit=limit, offset=offset),
+                )
+            except ValueError as exc:
+                return self._send_json(400, {"error": str(exc)})
+
+        if path == "/api/backups":
+            output = self._output_dir()
+            if output is None:
+                return self._send_json(200, {"backups": []})
+            items = []
+            for p in reversed(list_backups(output)):
+                stat = p.stat()
+                items.append(
+                    {
+                        "name": p.name,
+                        "size": stat.st_size,
+                        "mtime": stat.st_mtime,
+                    }
+                )
+            return self._send_json(200, {"backups": items})
+
+        if path == "/media/file":
+            rel = query.get("path", [""])[0]
+            return self._serve_media_file(rel)
+
+        if path == "/media/thumb":
+            rel = query.get("path", [""])[0]
+            return self._serve_thumbnail(rel)
+
+        self._send_json(404, {"error": "接口不存在"})
+
+    def do_POST(self) -> None:  # noqa: N802
+        path = urlsplit(self.path).path
+
+        if path == "/api/auth/login":
+            try:
+                body = self._read_json_body()
+            except Exception as exc:
+                return self._send_json(400, {"error": str(exc)})
+            pwd_hash = self._password_hash()
+            password = str(body.get("password") or "")
+            if not verify_password(password, pwd_hash):
+                return self._send_json(403, {"error": "访问密码错误"})
+            token = self.server.issue_session_token(pwd_hash)
+            cookie = (
+                f"{SESSION_COOKIE_NAME}={token}; Path=/; Max-Age={SESSION_MAX_AGE_SECONDS}; "
+                "HttpOnly; SameSite=Lax"
+            )
+            return self._send_json(200, {"authenticated": True}, extra_headers={"Set-Cookie": cookie})
+
+        if path == "/api/auth/logout":
+            cookie = f"{SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"
+            return self._send_json(200, {"authenticated": False}, extra_headers={"Set-Cookie": cookie})
+
+        if not self._require_auth():
+            return
+
+        try:
+            body = self._read_json_body()
+        except Exception as exc:
+            return self._send_json(400, {"error": str(exc)})
+
+        try:
+            if path == "/api/actions/sync":
+                mode = str(body.get("mode") or "incremental")
+                max_posts_raw = body.get("max_posts")
+                max_posts = int(max_posts_raw) if max_posts_raw is not None else None
+                task = self.server.service.start_sync(mode=mode, max_posts=max_posts)
+                return self._send_json(202, {"started": True, "task": task})
+
+            if path == "/api/actions/cancel":
+                cancelled = self.server.service.cancel_active_task()
+                return self._send_json(200, {"cancelled": cancelled})
+
+            if path == "/api/actions/import-cookie":
+                cookie_text = str(body.get("cookie_text") or "")
+                username = body.get("username")
+                task = self.server.service.start_import_cookie(
+                    cookie_text, str(username) if username is not None else None
+                )
+                return self._send_json(202, {"started": True, "task": task})
+
+            if path == "/api/actions/clear-session":
+                self.server.service.clear_browser_session()
+                return self._send_json(200, {"cleared": True})
+
+            if path == "/api/actions/retry-failed":
+                task = self.server.service.start_maintenance_action("retry_failed")
+                return self._send_json(202, {"started": True, "task": task})
+
+            if path == "/api/actions/verify":
+                task = self.server.service.start_maintenance_action("verify")
+                return self._send_json(202, {"started": True, "task": task})
+
+            if path == "/api/actions/backup":
+                task = self.server.service.start_maintenance_action("backup")
+                return self._send_json(202, {"started": True, "task": task})
+
+            if path == "/api/actions/restore":
+                filename = str(body.get("filename") or "").strip()
+                output = self._output_dir()
+                if output is None or not filename:
+                    return self._send_json(400, {"error": "请指定要恢复的备份文件名"})
+                bdir = backup_dir_for(output).resolve()
+                target = (bdir / filename).resolve()
+                try:
+                    target.relative_to(bdir)
+                except ValueError:
+                    return self._send_json(403, {"error": "非法的备份文件路径"})
+                if not target.is_file():
+                    return self._send_json(404, {"error": "找不到指定备份文件"})
+                task = self.server.service.start_maintenance_action(
+                    "restore", {"backup_path": str(target)}
+                )
+                return self._send_json(202, {"started": True, "task": task})
+
+            if path == "/api/actions/clear-risk-pause":
+                return self._send_json(200, self.server.service.clear_risk_pause())
+
+            if path == "/api/webhook/test":
+                settings = self.server.service.get_settings()
+                webhook_url = str(body.get("webhook_url") or settings.get("webhook_url") or "").strip()
+                proxy_url = str(body.get("proxy_url") or settings.get("proxy_url") or "").strip()
+                ok, detail = send_webhook_notification(
+                    webhook_url,
+                    event="test",
+                    title="X 点赞媒体归档器 — Webhook 测试",
+                    message="这是一条来自归档后台服务的测试通知，说明告警通道工作正常。",
+                    proxy_url=proxy_url,
+                )
+                return self._send_json(200 if ok else 400, {"ok": ok, "detail": detail})
+        except ValueError as exc:
+            return self._send_json(400, {"error": str(exc)})
+        except RuntimeError as exc:
+            return self._send_json(409, {"error": str(exc)})
+
+        self._send_json(404, {"error": "接口不存在"})
+
+    def do_PUT(self) -> None:  # noqa: N802
+        path = urlsplit(self.path).path
+        if not self._require_auth():
+            return
+        try:
+            body = self._read_json_body()
+        except Exception as exc:
+            return self._send_json(400, {"error": str(exc)})
+
+        if path == "/api/settings":
+            try:
+                updated = self.server.service.update_user_settings(body)
+                return self._send_json(200, updated)
+            except ValueError as exc:
+                return self._send_json(400, {"error": str(exc)})
+
+        if path.startswith("/api/authors/") and path.endswith("/alias"):
+            author_id = unquote(path[len("/api/authors/") : -len("/alias")]).strip("/")
+            output = self._output_dir()
+            if output is None or not author_id:
+                return self._send_json(400, {"error": "缺少归档目录或作者 ID"})
+            alias = str(body.get("alias") or "").strip()
+            db = ArchiveDatabase(output)
+            try:
+                db.set_author_alias(author_id, alias)
+            finally:
+                db.close()
+            return self._send_json(200, {"ok": True, "alias": alias})
+
+        if path.startswith("/api/authors/") and path.endswith("/star"):
+            author_id = unquote(path[len("/api/authors/") : -len("/star")]).strip("/")
+            output = self._output_dir()
+            if output is None or not author_id:
+                return self._send_json(400, {"error": "缺少归档目录或作者 ID"})
+            starred = bool(body.get("starred", True))
+            db = ArchiveDatabase(output)
+            try:
+                found = db.set_author_starred(author_id, starred)
+            finally:
+                db.close()
+            if not found:
+                return self._send_json(404, {"error": "找不到该作者"})
+            return self._send_json(200, {"ok": True, "is_starred": starred})
+
+        self._send_json(404, {"error": "接口不存在"})
+
+    def _serve_static(self, filename: str) -> None:
+        if filename == "favicon.ico":
+            from archiver.config import app_icon_file
+
+            ico = app_icon_file()
+            # This is both the browser favicon and the in-page brand image.
+            return self._send_bytes(200, "image/x-icon", ico.read_bytes(), cache="no-cache")
+        target = (self.server.web_root / filename).resolve()
+        try:
+            target.relative_to(self.server.web_root.resolve())
+        except ValueError:
+            return self._send_json(403, {"error": "禁止访问"})
+        if not target.is_file():
+            return self._send_json(404, {"error": "资源不存在"})
+        self._send_bytes(200, _guess_mime_type(target), target.read_bytes(), cache="no-cache")
+
+    def _serve_media_file(self, rel_path: str) -> None:
+        target = self._safe_media_target(rel_path)
+        if target is None:
+            return self._send_json(403, {"error": "非法的媒体路径"})
+        if not target.is_file():
+            return self._send_json(404, {"error": "媒体文件不存在"})
+
+        size = target.stat().st_size
+        mime = _guess_mime_type(target)
+        range_header = self.headers.get("Range")
+        if range_header:
+            parsed_range = _parse_range_header(range_header, size)
+            if parsed_range is None:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            start, end = parsed_range
+            chunk_len = end - start + 1
+            self.send_response(206)
+            self.send_header("Content-Type", mime)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.send_header("Content-Length", str(chunk_len))
+            self.send_header("Cache-Control", "private, max-age=3600")
+            self.end_headers()
+            try:
+                with target.open("rb") as f:
+                    f.seek(start)
+                    remaining = chunk_len
+                    while remaining > 0:
+                        data = f.read(min(262144, remaining))
+                        if not data:
+                            break
+                        self.wfile.write(data)
+                        remaining -= len(data)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                return
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(size))
+        self.send_header("Cache-Control", "private, max-age=3600")
+        self.end_headers()
+        try:
+            with target.open("rb") as f:
+                while True:
+                    data = f.read(262144)
+                    if not data:
+                        break
+                    self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            return
+
+    def _serve_thumbnail(self, rel_path: str) -> None:
+        target = self._safe_media_target(rel_path)
+        if target is None:
+            return self._send_json(403, {"error": "非法的媒体路径"})
+        if not target.is_file():
+            return self._send_json(404, {"error": "媒体文件不存在"})
+        thumb = _get_or_create_thumbnail(target, rel_path)
+        if thumb is None:
+            return self._send_json(404, {"error": "不支持生成缩略图"})
+        self._send_bytes(200, "image/jpeg", thumb.read_bytes(), cache="public, max-age=604800")
+
+    def _handle_sse(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+
+        sub = self.server.service.subscribe()
+        try:
+            snap = json.dumps(self.server.service.status_snapshot(), ensure_ascii=False)
+            self.wfile.write(f"event: status\ndata: {snap}\n\n".encode("utf-8"))
+            self.wfile.flush()
+            while not self.server.service.is_stopped():
+                try:
+                    event_name, payload = sub.get(timeout=15)
+                    data = json.dumps(payload, ensure_ascii=False)
+                    self.wfile.write(f"event: {event_name}\ndata: {data}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                except queue.Empty:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+        finally:
+            self.server.service.unsubscribe(sub)

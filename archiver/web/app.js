@@ -1,0 +1,1103 @@
+(function () {
+  "use strict";
+
+  const AUTHORS_PAGE_SIZE = 24;
+  const AUTHOR_DETAIL_PAGE_SIZE = 48;
+
+  const state = {
+    view: "sync",
+    status: null,
+    settings: null,
+    sse: null,
+    authorsStartPage: 0,
+    authorsEndPage: -1,
+    authorsTotal: 0,
+    authorsStarredTotal: 0,
+    authorsHasMore: false,
+    authorsLoading: false,
+    authorsReqSeq: 0,
+    authorsSort: "recent",
+    authorsQuery: "",
+    authorsStarredOnly: false,
+    authorsSeed: Math.floor(Math.random() * 1_000_000_000) + 1,
+    currentAuthorId: null,
+    currentAuthorStarred: false,
+    authorDetailStartPage: 0,
+    authorDetailEndPage: -1,
+    authorDetailTotal: 0,
+    authorDetailHasMore: false,
+    authorDetailLoading: false,
+    authorDetailReqSeq: 0,
+    authorDetailKind: "",
+    authorDetailMedia: [],
+    lightboxIndex: -1,
+    failuresPage: 0,
+    failuresState: "failed",
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function esc(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function fmtTime(iso) {
+    if (!iso) return "-";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso);
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function fmtBytes(bytes) {
+    if (bytes == null) return "-";
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function toast(msg, isError = false) {
+    const el = document.createElement("div");
+    el.className = "toast" + (isError ? " err" : "");
+    el.textContent = msg;
+    $("toast-container").appendChild(el);
+    setTimeout(() => el.remove(), 4200);
+  }
+
+  async function api(url, options = {}) {
+    const resp = await fetch(url, {
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+      ...options,
+    });
+    if (resp.status === 401) {
+      $("auth-overlay").classList.remove("hidden");
+      throw new Error("需要访问密码登录");
+    }
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data.error || `请求失败 (${resp.status})`);
+    }
+    return data;
+  }
+
+  // ---- Auth ----
+  async function checkAuthAndBoot() {
+    const auth = await fetch("/api/auth/status", { credentials: "same-origin" }).then((r) => r.json());
+    if (auth.password_required) {
+      $("logout-btn").classList.remove("hidden");
+    } else {
+      $("logout-btn").classList.add("hidden");
+    }
+    if (auth.password_required && !auth.authenticated) {
+      $("auth-overlay").classList.remove("hidden");
+      return;
+    }
+    $("auth-overlay").classList.add("hidden");
+    await bootDashboard();
+  }
+
+  $("auth-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const errEl = $("auth-error");
+    errEl.classList.add("hidden");
+    try {
+      await api("/api/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ password: $("auth-password-input").value }),
+      });
+      $("auth-password-input").value = "";
+      $("auth-overlay").classList.add("hidden");
+      await bootDashboard();
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove("hidden");
+    }
+  });
+
+  $("logout-btn").addEventListener("click", async () => {
+    await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
+    if (state.sse) {
+      state.sse.close();
+      state.sse = null;
+    }
+    $("auth-overlay").classList.remove("hidden");
+  });
+
+  // ---- Boot & SSE ----
+  async function bootDashboard() {
+    await Promise.all([loadSettings(), loadStatus()]);
+    connectSSE();
+    switchView(state.view);
+  }
+
+  function connectSSE() {
+    if (state.sse) state.sse.close();
+    const es = new EventSource("/api/events");
+    state.sse = es;
+    es.addEventListener("open", () => {
+      $("sse-indicator").textContent = "实时连接";
+      $("sse-indicator").className = "pill pill-ok";
+    });
+    es.addEventListener("error", () => {
+      $("sse-indicator").textContent = "重连中…";
+      $("sse-indicator").className = "pill pill-warn";
+    });
+    es.addEventListener("status", (evt) => {
+      try {
+        applyStatus(JSON.parse(evt.data));
+      } catch (_) {}
+    });
+    es.addEventListener("log", (evt) => {
+      try {
+        const { line } = JSON.parse(evt.data);
+        appendLogLine(line);
+      } catch (_) {}
+    });
+  }
+
+  function appendLogLine(line) {
+    const box = $("log-terminal");
+    box.textContent += (box.textContent ? "\n" : "") + line;
+    const lines = box.textContent.split("\n");
+    if (lines.length > 500) {
+      box.textContent = lines.slice(-400).join("\n");
+    }
+    if ($("log-autoscroll").checked) {
+      box.scrollTop = box.scrollHeight;
+    }
+  }
+
+  async function loadStatus() {
+    const status = await api("/api/status");
+    applyStatus(status);
+  }
+
+  function applyStatus(status) {
+    state.status = status;
+    const busy = Boolean(status.busy);
+    $("btn-sync-inc").disabled = busy;
+    $("btn-sync-deep").disabled = busy;
+    $("btn-cancel-task").disabled = !busy;
+    $("btn-open-cookie-modal").disabled = busy;
+    $("btn-clear-session").disabled = busy;
+    $("btn-retry-failed").disabled = busy || !(status.insights && status.insights.failed_count > 0);
+    $("btn-backup-db").disabled = busy;
+    $("btn-verify-db").disabled = busy;
+
+    $("header-session-badge").textContent = status.has_session ? "会话已就绪" : "尚未导入 Cookie";
+    $("header-session-badge").className = "pill " + (status.has_session ? "pill-ok" : "pill-warn");
+
+    if (status.risk_paused) {
+      $("header-auto-badge").textContent = "风控已熔断";
+      $("header-auto-badge").className = "pill pill-danger";
+      $("risk-banner").classList.remove("hidden");
+      $("risk-banner-reason").textContent = status.risk_pause_reason || "X 返回受限信号，请核查账号或更新 Cookie。";
+    } else {
+      $("risk-banner").classList.add("hidden");
+      if (status.auto_enabled) {
+        $("header-auto-badge").textContent = status.in_quiet_hours ? "夜间静默中" : "自动同步已开启";
+        $("header-auto-badge").className = "pill " + (status.in_quiet_hours ? "pill-warn" : "pill-ok");
+      } else {
+        $("header-auto-badge").textContent = "仅手动同步";
+        $("header-auto-badge").className = "pill pill-muted";
+      }
+    }
+
+    const dot = $("status-dot");
+    if (status.risk_paused) {
+      dot.className = "dot dot-danger";
+      $("status-title").textContent = "风控暂停";
+      $("status-detail").textContent = status.risk_pause_reason || "已停止自动请求以保护账号";
+    } else if (busy && status.active_task) {
+      dot.className = "dot dot-busy";
+      $("status-title").textContent = status.active_task.label;
+      $("status-detail").textContent = status.active_task.automatic ? "后台子进程正在增量检查…" : "独立子进程正在执行任务…";
+    } else {
+      dot.className = "dot dot-idle";
+      $("status-title").textContent = "服务运行中";
+      $("status-detail").textContent = status.last_summary
+        ? `最近任务：${status.last_summary.label}（${status.last_summary.outcome}）`
+        : "等待下一次手动或定时同步";
+    }
+    $("status-next").textContent = status.next_auto_run ? `下次检查：${fmtTime(status.next_auto_run)}` : "";
+
+    if (Array.isArray(status.logs) && !$("log-terminal").textContent) {
+      $("log-terminal").textContent = status.logs.join("\n");
+      if ($("log-autoscroll").checked) {
+        $("log-terminal").scrollTop = $("log-terminal").scrollHeight;
+      }
+    }
+
+    if (state.view === "runs") renderRunsFromInsights(status.insights);
+    if (state.view === "maintenance" && !busy) loadMaintenance();
+  }
+
+  // ---- Settings ----
+  async function loadSettings() {
+    const s = await api("/api/settings");
+    state.settings = s;
+    $("set-output-dir").value = s.output_dir || "";
+    $("set-username").value = s.username || "";
+    $("set-max-posts").value = s.max_posts ?? 100;
+    $("set-early-stop").value = s.early_stop_consecutive ?? 10;
+    $("set-auto-enabled").checked = Boolean(s.auto_enabled);
+    $("set-interval").value = String(s.interval_minutes || 90);
+    $("set-jitter").value = String(s.jitter_ratio ?? 0.25);
+    $("set-quiet-enabled").checked = Boolean(s.quiet_hours_enabled);
+    $("set-quiet-start").value = s.quiet_start || "01:00";
+    $("set-quiet-end").value = s.quiet_end || "08:00";
+    $("set-proxy").value = s.proxy_url || "";
+    $("set-timeout").value = s.run_timeout_seconds || 1800;
+    $("set-webhook").value = s.webhook_url || "";
+    $("set-password").value = "";
+    $("btn-clear-password").disabled = !s.has_password;
+  }
+
+  $("settings-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const payload = {
+      output_dir: $("set-output-dir").value.trim(),
+      username: $("set-username").value.trim(),
+      max_posts: Number($("set-max-posts").value || 100),
+      early_stop_consecutive: Number($("set-early-stop").value || 10),
+      auto_enabled: $("set-auto-enabled").checked,
+      interval_minutes: Number($("set-interval").value),
+      jitter_ratio: Number($("set-jitter").value),
+      quiet_hours_enabled: $("set-quiet-enabled").checked,
+      quiet_start: $("set-quiet-start").value || "01:00",
+      quiet_end: $("set-quiet-end").value || "08:00",
+      proxy_url: $("set-proxy").value.trim(),
+      run_timeout_seconds: Number($("set-timeout").value || 1800),
+      webhook_url: $("set-webhook").value.trim(),
+    };
+    const newPwd = $("set-password").value;
+    if (newPwd) payload.access_password = newPwd;
+    try {
+      await api("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
+      toast("设置已保存");
+      await loadSettings();
+      await loadStatus();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  $("btn-clear-password").addEventListener("click", async () => {
+    if (!confirm("确定移除局域网访问密码吗？移除后同网段设备可直接打开控制台。")) return;
+    try {
+      await api("/api/settings", { method: "PUT", body: JSON.stringify({ access_password: "__CLEAR__" }) });
+      toast("已移除访问密码");
+      await loadSettings();
+      await checkAuthAndBoot();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  $("btn-test-webhook").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/webhook/test", {
+        method: "POST",
+        body: JSON.stringify({
+          webhook_url: $("set-webhook").value.trim(),
+          proxy_url: $("set-proxy").value.trim(),
+        }),
+      });
+      toast(`Webhook 测试成功：${res.detail}`);
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  // ---- Actions ----
+  $("btn-sync-inc").addEventListener("click", async () => {
+    try {
+      await api("/api/actions/sync", { method: "POST", body: JSON.stringify({ mode: "incremental" }) });
+      toast("已启动日常增量同步");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  $("btn-sync-deep").addEventListener("click", () => {
+    $("deep-sync-modal").classList.remove("hidden");
+  });
+
+  $("btn-start-deep-sync").addEventListener("click", async () => {
+    const maxPosts = Number($("deep-max-posts").value || 0);
+    if (maxPosts === 0 && !confirm("设为 0 将滚动全部历史点赞，请求量较大，确认继续？")) return;
+    $("deep-sync-modal").classList.add("hidden");
+    try {
+      await api("/api/actions/sync", {
+        method: "POST",
+        body: JSON.stringify({ mode: "deep", max_posts: maxPosts }),
+      });
+      toast("已启动深度补扫");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  $("btn-cancel-task").addEventListener("click", async () => {
+    try {
+      await api("/api/actions/cancel", { method: "POST", body: "{}" });
+      toast("已发送取消信号");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  const openCookieModal = () => {
+    $("cookie-textarea").value = "";
+    $("cookie-modal").classList.remove("hidden");
+  };
+  $("btn-open-cookie-modal").addEventListener("click", openCookieModal);
+  $("risk-import-btn").addEventListener("click", openCookieModal);
+
+  $("btn-submit-cookie").addEventListener("click", async () => {
+    try {
+      await api("/api/actions/import-cookie", {
+        method: "POST",
+        body: JSON.stringify({
+          cookie_text: $("cookie-textarea").value,
+          username: $("set-username").value.trim(),
+        }),
+      });
+      $("cookie-modal").classList.add("hidden");
+      toast("正在后台验证并导入 Cookie…");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  $("btn-clear-session").addEventListener("click", async () => {
+    if (!confirm("确定清除本机 X 登录会话吗？之后需重新粘贴 Cookie。")) return;
+    try {
+      await api("/api/actions/clear-session", { method: "POST", body: "{}" });
+      toast("已清除登录会话");
+      await loadStatus();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  $("risk-clear-btn").addEventListener("click", async () => {
+    try {
+      await api("/api/actions/clear-risk-pause", { method: "POST", body: "{}" });
+      toast("已解除风控暂停告警");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  document.querySelectorAll("[data-close-modal]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      $(btn.getAttribute("data-close-modal")).classList.add("hidden");
+    });
+  });
+
+  // ---- Navigation ----
+  function switchView(view) {
+    state.view = view;
+    document.querySelectorAll(".nav-pill").forEach((el) => {
+      el.classList.toggle("active", el.dataset.view === view);
+    });
+    document.querySelectorAll(".view").forEach((el) => {
+      el.classList.toggle("hidden", el.id !== `view-${view}`);
+    });
+    if (view === "authors") {
+      if (state.currentAuthorId) {
+        if (state.authorDetailEndPage < 0) loadAuthorDetailReset(0);
+      } else if (state.authorsEndPage < 0) {
+        loadAuthorsReset(0);
+      }
+    } else if (view === "runs") {
+      loadRuns();
+    } else if (view === "maintenance") {
+      loadMaintenance();
+    }
+  }
+
+  document.querySelectorAll(".nav-pill").forEach((btn) => {
+    btn.addEventListener("click", () => switchView(btn.dataset.view));
+  });
+
+  // ---- Authors Gallery & Detail ----
+  let searchTimer = null;
+  $("author-search").addEventListener("input", (e) => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      state.authorsQuery = e.target.value;
+      loadAuthorsReset(0);
+    }, 300);
+  });
+
+  $("author-sort").addEventListener("change", (e) => {
+    state.authorsSort = e.target.value;
+    if (state.authorsSort === "random") {
+      state.authorsSeed = Math.floor(Math.random() * 1_000_000_000) + 1;
+    }
+    loadAuthorsReset(0);
+  });
+
+  $("btn-random-shuffle").addEventListener("click", () => {
+    state.authorsSort = "random";
+    $("author-sort").value = "random";
+    state.authorsSeed = Math.floor(Math.random() * 1_000_000_000) + 1;
+    loadAuthorsReset(0);
+  });
+
+  $("btn-starred-filter").addEventListener("click", () => {
+    state.authorsStarredOnly = !state.authorsStarredOnly;
+    updateStarredFilterButton();
+    loadAuthorsReset(0);
+  });
+
+  $("btn-refresh-authors").addEventListener("click", () => loadAuthorsReset(state.authorsStartPage));
+  $("btn-authors-prev").addEventListener("click", loadPrevAuthorsPage);
+  $("btn-authors-more").addEventListener("click", loadNextAuthorsPage);
+  $("btn-authors-top").addEventListener("click", () => window.scrollTo({ top: 0, behavior: "smooth" }));
+  $("btn-detail-prev").addEventListener("click", loadPrevAuthorDetailPage);
+  $("btn-detail-more").addEventListener("click", loadNextAuthorDetailPage);
+  $("btn-detail-top").addEventListener("click", () => window.scrollTo({ top: 0, behavior: "smooth" }));
+
+  $("authors-jump-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const totalPages = Math.max(1, Math.ceil((state.authorsTotal || 0) / AUTHORS_PAGE_SIZE));
+    const raw = Number($("authors-jump-input").value);
+    if (!Number.isFinite(raw) || raw < 1) {
+      toast(`请输入 1 到 ${totalPages} 之间的页码`, true);
+      return;
+    }
+    const targetPage = Math.min(totalPages, Math.max(1, Math.floor(raw)));
+    $("authors-jump-input").value = String(targetPage);
+    loadAuthorsReset(targetPage - 1);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  });
+
+  $("detail-jump-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const totalPages = Math.max(1, Math.ceil((state.authorDetailTotal || 0) / AUTHOR_DETAIL_PAGE_SIZE));
+    const raw = Number($("detail-jump-input").value);
+    if (!Number.isFinite(raw) || raw < 1) {
+      toast(`请输入 1 到 ${totalPages} 之间的页码`, true);
+      return;
+    }
+    const targetPage = Math.min(totalPages, Math.max(1, Math.floor(raw)));
+    $("detail-jump-input").value = String(targetPage);
+    loadAuthorDetailReset(targetPage - 1);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  });
+
+  function updateStarredFilterButton() {
+    const btn = $("btn-starred-filter");
+    const count = state.authorsStarredTotal || 0;
+    btn.textContent = `${state.authorsStarredOnly ? "★" : "☆"} 仅看星标 (${count})`;
+    btn.classList.toggle("btn-starred-active", state.authorsStarredOnly);
+  }
+
+  function renderAuthorCardHtml(a) {
+    const title = a.author_alias || a.author_name || `@${a.author_handle}`;
+    const covers = a.covers || [];
+    const starred = Boolean(a.is_starred);
+    const slots = [0, 1, 2, 3]
+      .map((i) => {
+        const c = covers[i];
+        if (!c) return `<div class="collage-slot"></div>`;
+        if (c.kind === "video") return `<div class="collage-slot">▶ 视频</div>`;
+        return `<div class="collage-slot"><img loading="lazy" src="/media/thumb?path=${encodeURIComponent(c.rel_path)}" alt="" /></div>`;
+      })
+      .join("");
+    return `
+      <div class="author-card" data-author-id="${esc(a.author_id)}">
+        <button type="button" class="author-star-btn ${starred ? "starred" : ""}" data-star-id="${esc(a.author_id)}" data-starred="${starred ? "1" : "0"}" title="${starred ? "取消星标" : "星标此作者"}">${starred ? "★" : "☆"}</button>
+        <div class="author-collage">${slots}</div>
+        <div class="author-card-body">
+          <div class="author-card-name">${esc(title)}</div>
+          <div class="author-card-handle">@${esc(a.author_handle || "unknown")}</div>
+          <div class="author-card-counts">
+            <span>${a.posts_count || 0} 帖</span>
+            <span>${a.media_count || 0} 媒体</span>
+            <span>${fmtTime(a.last_seen_at)}</span>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function updateAuthorsChrome() {
+    const total = state.authorsTotal || 0;
+    const totalPages = Math.max(1, Math.ceil(total / AUTHORS_PAGE_SIZE));
+    $("author-total-pill").textContent = `${total} 位作者`;
+    updateStarredFilterButton();
+    if (total === 0) {
+      $("authors-range-info").textContent = "暂无匹配作者";
+    } else if (state.authorsStartPage === state.authorsEndPage) {
+      $("authors-range-info").textContent = `第 ${state.authorsStartPage + 1} / ${totalPages} 页（共 ${total} 位）`;
+    } else {
+      $("authors-range-info").textContent = `已加载第 ${state.authorsStartPage + 1}–${Math.max(state.authorsStartPage, state.authorsEndPage) + 1} / ${totalPages} 页（共 ${total} 位）`;
+    }
+    $("authors-jump-input").max = String(totalPages);
+    $("authors-prev-wrap").classList.toggle("hidden", state.authorsStartPage <= 0);
+    $("btn-authors-more").classList.toggle("hidden", !state.authorsHasMore || state.authorsLoading);
+    if (state.authorsLoading) {
+      $("authors-stream-status").textContent = "正在加载作者…";
+    } else if (!total) {
+      $("authors-stream-status").textContent = "";
+    } else if (state.authorsHasMore) {
+      $("authors-stream-status").textContent = "向下滚动自动加载更多…";
+    } else {
+      $("authors-stream-status").textContent = "已加载至最后一页";
+    }
+  }
+
+  async function loadAuthorsReset(startPage = 0) {
+    $("authors-list-view").classList.remove("hidden");
+    $("author-detail-view").classList.add("hidden");
+    state.authorsReqSeq += 1;
+    state.authorsStartPage = Math.max(0, startPage);
+    state.authorsEndPage = state.authorsStartPage - 1;
+    state.authorsHasMore = false;
+    $("authors-grid").innerHTML = "";
+    await fetchAuthorsPage(state.authorsStartPage, "replace");
+  }
+
+  async function loadNextAuthorsPage() {
+    if (state.authorsLoading || !state.authorsHasMore || state.view !== "authors" || state.currentAuthorId) {
+      return;
+    }
+    await fetchAuthorsPage(state.authorsEndPage + 1, "append");
+  }
+
+  async function loadPrevAuthorsPage() {
+    if (state.authorsLoading || state.authorsStartPage <= 0) return;
+    await fetchAuthorsPage(state.authorsStartPage - 1, "prepend");
+  }
+
+  async function fetchAuthorsPage(pageIndex, mode) {
+    const seq = state.authorsReqSeq;
+    state.authorsLoading = true;
+    updateAuthorsChrome();
+    const params = new URLSearchParams({
+      q: state.authorsQuery,
+      sort: state.authorsSort,
+      limit: String(AUTHORS_PAGE_SIZE),
+      offset: String(pageIndex * AUTHORS_PAGE_SIZE),
+    });
+    if (state.authorsStarredOnly) params.set("starred_only", "1");
+    if (state.authorsSort === "random") params.set("seed", String(state.authorsSeed));
+
+    try {
+      const data = await api(`/api/authors?${params}`);
+      if (seq !== state.authorsReqSeq) return;
+      state.authorsTotal = Number(data.total || 0);
+      state.authorsStarredTotal = Number(data.starred_total || 0);
+      const list = data.authors || [];
+      const grid = $("authors-grid");
+
+      if (mode === "replace" && (!data.available || !list.length)) {
+        grid.innerHTML = `<div class="panel muted">${state.authorsStarredOnly ? "还没有星标作者。点击作者卡片右上角的 ☆ 即可收藏。" : "暂无可浏览的归档作者。"}</div>`;
+        state.authorsHasMore = false;
+        return;
+      }
+
+      const html = list.map(renderAuthorCardHtml).join("");
+      if (mode === "replace") {
+        grid.innerHTML = html;
+        state.authorsStartPage = pageIndex;
+        state.authorsEndPage = pageIndex;
+      } else if (mode === "append") {
+        grid.insertAdjacentHTML("beforeend", html);
+        state.authorsEndPage = Math.max(state.authorsEndPage, pageIndex);
+      } else if (mode === "prepend") {
+        grid.insertAdjacentHTML("afterbegin", html);
+        state.authorsStartPage = Math.min(state.authorsStartPage, pageIndex);
+      }
+
+      state.authorsHasMore = (state.authorsEndPage + 1) * AUTHORS_PAGE_SIZE < state.authorsTotal;
+    } catch (err) {
+      if (seq === state.authorsReqSeq) toast(err.message, true);
+    } finally {
+      if (seq === state.authorsReqSeq) {
+        state.authorsLoading = false;
+        updateAuthorsChrome();
+      }
+    }
+  }
+
+  $("authors-grid").addEventListener("click", async (e) => {
+    const starBtn = e.target.closest(".author-star-btn");
+    if (starBtn) {
+      e.stopPropagation();
+      const authorId = starBtn.dataset.starId;
+      const nextStarred = starBtn.dataset.starred !== "1";
+      await toggleAuthorStar(authorId, nextStarred, starBtn);
+      return;
+    }
+    const card = e.target.closest(".author-card");
+    if (card) {
+      state.currentAuthorId = card.dataset.authorId;
+      state.authorDetailKind = "";
+      loadAuthorDetailReset(0);
+    }
+  });
+
+  async function toggleAuthorStar(authorId, starred, cardBtn = null) {
+    try {
+      await api(`/api/authors/${encodeURIComponent(authorId)}/star`, {
+        method: "PUT",
+        body: JSON.stringify({ starred }),
+      });
+      state.authorsStarredTotal = Math.max(0, (state.authorsStarredTotal || 0) + (starred ? 1 : -1));
+      updateStarredFilterButton();
+
+      const btn = cardBtn || document.querySelector(`.author-star-btn[data-star-id="${CSS.escape(authorId)}"]`);
+      if (btn) {
+        btn.dataset.starred = starred ? "1" : "0";
+        btn.textContent = starred ? "★" : "☆";
+        btn.classList.toggle("starred", starred);
+        btn.title = starred ? "取消星标" : "星标此作者";
+      }
+      if (state.currentAuthorId === authorId) {
+        state.currentAuthorStarred = starred;
+        updateDetailStarButton();
+      }
+      if (state.authorsStarredOnly && !starred && btn) {
+        const card = btn.closest(".author-card");
+        if (card) card.remove();
+      }
+      toast(starred ? "已星标作者" : "已取消星标");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
+  function updateDetailStarButton() {
+    const btn = $("btn-star-author");
+    btn.textContent = state.currentAuthorStarred ? "★ 已星标" : "☆ 星标作者";
+    btn.classList.toggle("btn-starred-active", state.currentAuthorStarred);
+  }
+
+  $("btn-star-author").addEventListener("click", async () => {
+    if (!state.currentAuthorId) return;
+    await toggleAuthorStar(state.currentAuthorId, !state.currentAuthorStarred);
+  });
+
+  if ("IntersectionObserver" in window) {
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          loadNextAuthorsPage();
+        }
+      },
+      { rootMargin: "240px 0px" }
+    );
+    observer.observe($("authors-sentinel"));
+    const detailObserver = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          loadNextAuthorDetailPage();
+        }
+      },
+      { rootMargin: "240px 0px" }
+    );
+    detailObserver.observe($("detail-sentinel"));
+  }
+
+  $("btn-back-authors").addEventListener("click", () => {
+    state.authorDetailReqSeq += 1;
+    state.currentAuthorId = null;
+    $("authors-list-view").classList.remove("hidden");
+    $("author-detail-view").classList.add("hidden");
+    if (state.authorsEndPage < 0) {
+      loadAuthorsReset(0);
+    }
+  });
+
+  $("detail-kind-filter").querySelectorAll(".seg").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      $("detail-kind-filter").querySelectorAll(".seg").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.authorDetailKind = btn.dataset.kind;
+      loadAuthorDetailReset(0);
+    });
+  });
+
+  $("btn-edit-alias").addEventListener("click", async () => {
+    if (!state.currentAuthorId) return;
+    const current = $("detail-author-title").textContent;
+    const alias = prompt("输入自定义作者备注（留空清除备注）：", current);
+    if (alias === null) return;
+    try {
+      await api(`/api/authors/${encodeURIComponent(state.currentAuthorId)}/alias`, {
+        method: "PUT",
+        body: JSON.stringify({ alias }),
+      });
+      toast("备注已更新");
+      await loadAuthorDetailReset(state.authorDetailStartPage);
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  function updateAuthorDetailChrome() {
+    const total = state.authorDetailTotal || 0;
+    const totalPages = Math.max(1, Math.ceil(total / AUTHOR_DETAIL_PAGE_SIZE));
+    if (total === 0) {
+      $("detail-range-info").textContent = "暂无媒体";
+    } else if (state.authorDetailStartPage === state.authorDetailEndPage) {
+      $("detail-range-info").textContent = `第 ${state.authorDetailStartPage + 1} / ${totalPages} 页（共 ${total} 项）`;
+    } else {
+      $("detail-range-info").textContent = `已加载第 ${state.authorDetailStartPage + 1}–${Math.max(state.authorDetailStartPage, state.authorDetailEndPage) + 1} / ${totalPages} 页（共 ${total} 项）`;
+    }
+    $("detail-jump-input").max = String(totalPages);
+    $("detail-prev-wrap").classList.toggle("hidden", state.authorDetailStartPage <= 0);
+    $("btn-detail-more").classList.toggle("hidden", !state.authorDetailHasMore || state.authorDetailLoading);
+    if (state.authorDetailLoading) {
+      $("detail-stream-status").textContent = "正在加载媒体…";
+    } else if (!total) {
+      $("detail-stream-status").textContent = "";
+    } else if (state.authorDetailHasMore) {
+      $("detail-stream-status").textContent = "向下滚动自动加载更多…";
+    } else {
+      $("detail-stream-status").textContent = "已加载至最后一页";
+    }
+  }
+
+  function renderAuthorDetailMedia() {
+    const grid = $("detail-media-grid");
+    if (!state.authorDetailMedia.length) {
+      grid.innerHTML = `<div class="panel muted">没有可展示的媒体文件。</div>`;
+      return;
+    }
+    grid.innerHTML = state.authorDetailMedia
+      .map((m, idx) => {
+        const badge = `<span class="media-badge">${m.kind === "video" ? "MP4" : "IMG"}</span>`;
+        if (!m.rel_path || !m.exists) {
+          return `<div class="media-tile" data-idx="${idx}"><div class="media-video-placeholder"><span>文件缺失</span><span class="small muted">${esc(m.filename)}</span></div>${badge}</div>`;
+        }
+        if (m.kind === "video") {
+          return `
+            <div class="media-tile" data-idx="${idx}">
+              <div class="media-video-placeholder">
+                <div class="play-circle">▶</div>
+                <span class="small muted">${fmtBytes(m.byte_size)}</span>
+              </div>
+              ${badge}
+            </div>
+          `;
+        }
+        return `
+          <div class="media-tile" data-idx="${idx}">
+            <img loading="lazy" src="/media/thumb?path=${encodeURIComponent(m.rel_path)}" alt="${esc(m.filename)}" />
+            ${badge}
+          </div>
+        `;
+      })
+      .join("");
+    grid.querySelectorAll(".media-tile").forEach((tile) => {
+      tile.addEventListener("click", () => openLightbox(Number(tile.dataset.idx)));
+    });
+  }
+
+  async function loadAuthorDetailReset(startPage = 0) {
+    if (!state.currentAuthorId) return;
+    $("authors-list-view").classList.add("hidden");
+    $("author-detail-view").classList.remove("hidden");
+    state.authorDetailReqSeq += 1;
+    state.authorDetailStartPage = Math.max(0, startPage);
+    state.authorDetailEndPage = state.authorDetailStartPage - 1;
+    state.authorDetailTotal = 0;
+    state.authorDetailHasMore = false;
+    state.authorDetailMedia = [];
+    $("detail-media-grid").innerHTML = "";
+    await fetchAuthorDetailPage(state.authorDetailStartPage, "replace");
+  }
+
+  async function loadNextAuthorDetailPage() {
+    if (
+      state.authorDetailLoading ||
+      !state.authorDetailHasMore ||
+      state.view !== "authors" ||
+      !state.currentAuthorId
+    ) {
+      return;
+    }
+    await fetchAuthorDetailPage(state.authorDetailEndPage + 1, "append");
+  }
+
+  async function loadPrevAuthorDetailPage() {
+    if (state.authorDetailLoading || state.authorDetailStartPage <= 0 || !state.currentAuthorId) return;
+    await fetchAuthorDetailPage(state.authorDetailStartPage - 1, "prepend");
+  }
+
+  async function fetchAuthorDetailPage(pageIndex, mode) {
+    const seq = state.authorDetailReqSeq;
+    const authorId = state.currentAuthorId;
+    state.authorDetailLoading = true;
+    updateAuthorDetailChrome();
+    const params = new URLSearchParams({
+      limit: String(AUTHOR_DETAIL_PAGE_SIZE),
+      offset: String(pageIndex * AUTHOR_DETAIL_PAGE_SIZE),
+    });
+    if (state.authorDetailKind) params.set("kind", state.authorDetailKind);
+    try {
+      const data = await api(`/api/authors/${encodeURIComponent(authorId)}?${params}`);
+      if (seq !== state.authorDetailReqSeq || authorId !== state.currentAuthorId) return;
+      const a = data.author;
+      state.currentAuthorStarred = Boolean(a.is_starred);
+      updateDetailStarButton();
+      $("detail-author-title").textContent = a.author_alias || a.author_name || `@${a.author_handle}`;
+      $("detail-author-sub").textContent = `@${a.author_handle} · ${a.posts_count} 帖 · ${a.media_count} 媒体`;
+      state.authorDetailTotal = Number(data.total || 0);
+      const media = data.media || [];
+      if (mode === "replace") {
+        state.authorDetailMedia = media;
+        state.authorDetailStartPage = pageIndex;
+        state.authorDetailEndPage = pageIndex;
+      } else if (mode === "append") {
+        state.authorDetailMedia.push(...media);
+        state.authorDetailEndPage = Math.max(state.authorDetailEndPage, pageIndex);
+      } else if (mode === "prepend") {
+        state.authorDetailMedia.unshift(...media);
+        state.authorDetailStartPage = Math.min(state.authorDetailStartPage, pageIndex);
+      }
+      state.authorDetailHasMore = (state.authorDetailEndPage + 1) * AUTHOR_DETAIL_PAGE_SIZE < state.authorDetailTotal;
+      renderAuthorDetailMedia();
+    } catch (err) {
+      if (seq === state.authorDetailReqSeq) toast(err.message, true);
+    } finally {
+      if (seq === state.authorDetailReqSeq) {
+        state.authorDetailLoading = false;
+        updateAuthorDetailChrome();
+      }
+    }
+  }
+
+  // ---- Lightbox ----
+  function openLightbox(idx) {
+    if (idx < 0 || idx >= state.authorDetailMedia.length) return;
+    state.lightboxIndex = idx;
+    const item = state.authorDetailMedia[idx];
+    const stage = $("lb-stage");
+    const fileUrl = `/media/file?path=${encodeURIComponent(item.rel_path || "")}`;
+    if (!item.rel_path || !item.exists) {
+      stage.innerHTML = `<div class="muted">本地文件不存在：${esc(item.filename)}</div>`;
+    } else if (item.kind === "video") {
+      stage.innerHTML = `<video src="${fileUrl}" controls autoplay playsinline></video>`;
+    } else {
+      stage.innerHTML = `<img src="${fileUrl}" alt="${esc(item.filename)}" />`;
+    }
+    $("lb-text").textContent = item.text || "(无文字内容)";
+    $("lb-sub").textContent = `${item.filename} · ${fmtBytes(item.byte_size)} · 归档于 ${fmtTime(item.downloaded_at)}`;
+    $("lb-x-link").href = item.post_url || "#";
+    $("lb-raw-link").href = fileUrl;
+    $("lightbox").classList.remove("hidden");
+  }
+
+  function closeLightbox() {
+    $("lb-stage").innerHTML = "";
+    $("lightbox").classList.add("hidden");
+    state.lightboxIndex = -1;
+  }
+
+  $("lb-close").addEventListener("click", closeLightbox);
+  $("lb-prev").addEventListener("click", () => {
+    if (state.lightboxIndex > 0) openLightbox(state.lightboxIndex - 1);
+  });
+  $("lb-next").addEventListener("click", () => {
+    if (state.lightboxIndex + 1 < state.authorDetailMedia.length) openLightbox(state.lightboxIndex + 1);
+  });
+  document.addEventListener("keydown", (e) => {
+    if ($("lightbox").classList.contains("hidden")) return;
+    if (e.key === "Escape") closeLightbox();
+    else if (e.key === "ArrowLeft" && state.lightboxIndex > 0) openLightbox(state.lightboxIndex - 1);
+    else if (e.key === "ArrowRight" && state.lightboxIndex + 1 < state.authorDetailMedia.length) openLightbox(state.lightboxIndex + 1);
+  });
+
+  // ---- Runs ----
+  $("btn-refresh-runs").addEventListener("click", loadRuns);
+  async function loadRuns() {
+    const data = await api("/api/runs");
+    renderRunsFromInsights(data);
+  }
+
+  function renderRunsFromInsights(data) {
+    if (!data || !data.available) {
+      $("runs-stats").innerHTML = "";
+      $("runs-list").innerHTML = `<div class="muted">尚无归档运行记录。</div>`;
+      return;
+    }
+    const s = data.summary || {};
+    $("runs-stats").innerHTML = `
+      <div class="stat-card"><div class="stat-val">${s.runs || 0}</div><div class="stat-label">累计运行次数</div></div>
+      <div class="stat-card"><div class="stat-val" style="color:var(--ok)">${data.media_done || 0}</div><div class="stat-label">本地已归档媒体</div></div>
+      <div class="stat-card"><div class="stat-val" style="color:var(--blue)">${s.skipped || 0}</div><div class="stat-label">累计去重跳过</div></div>
+      <div class="stat-card"><div class="stat-val" style="color:var(--warn)">${data.failed_count || 0} / ${data.gone_count || 0}</div><div class="stat-label">待重试失败 / 永久失效</div></div>
+    `;
+    const stateLabel = {
+      completed: ["完成", "pill-ok"],
+      completed_with_errors: ["部分失败", "pill-warn"],
+      failed: ["失败", "pill-danger"],
+      cancelled: ["已取消", "pill-muted"],
+      interrupted: ["已中断", "pill-muted"],
+      running: ["运行中", "pill-warn"],
+    };
+    const runs = data.runs || [];
+    $("runs-list").innerHTML = runs.length
+      ? runs
+          .map((r) => {
+            const [lbl, cls] = stateLabel[r.state] || [r.state, "pill-muted"];
+            const earlyTag = r.early_stopped ? `<span class="pill pill-ok">早停省流</span>` : "";
+            return `
+              <div class="run-row">
+                <div class="row-main">
+                  <div class="row-title">${fmtTime(r.started_at)} · ${r.automatic ? "自动调度" : "手动触发"} ${earlyTag}</div>
+                  <div class="row-sub">${esc(r.detail || "无补充说明")}</div>
+                </div>
+                <span class="pill ${cls}">${lbl}</span>
+                <div class="small muted">发现 ${r.posts_found} · 新增 ${r.media_downloaded} · 跳过 ${r.media_skipped} · 失效 ${r.media_gone || 0} · 失败 ${r.media_failed}</div>
+              </div>
+            `;
+          })
+          .join("")
+      : `<div class="muted">暂无运行记录。</div>`;
+  }
+
+  // ---- Maintenance ----
+  $("fail-state-filter").querySelectorAll(".seg").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      $("fail-state-filter").querySelectorAll(".seg").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.failuresState = btn.dataset.state;
+      state.failuresPage = 0;
+      loadMaintenance();
+    });
+  });
+
+  $("btn-retry-failed").addEventListener("click", async () => {
+    try {
+      await api("/api/actions/retry-failed", { method: "POST", body: "{}" });
+      toast("已开始直接通过 CDN 重试失败项");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  $("btn-backup-db").addEventListener("click", async () => {
+    try {
+      await api("/api/actions/backup", { method: "POST", body: "{}" });
+      toast("数据库备份已启动");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  $("btn-verify-db").addEventListener("click", async () => {
+    try {
+      await api("/api/actions/verify", { method: "POST", body: "{}" });
+      toast("已启动离线 SHA-256 校验");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  async function loadMaintenance() {
+    const limit = 30;
+    const [fails, backups, status] = await Promise.all([
+      api(`/api/failures?state=${state.failuresState}&limit=${limit}&offset=${state.failuresPage * limit}`),
+      api("/api/backups"),
+      api("/api/status"),
+    ]);
+    const listEl = $("failures-list");
+    if (!fails.available || !fails.failed.length) {
+      listEl.innerHTML = `<div class="muted small">当前筛选下没有记录。</div>`;
+      $("failures-pager").innerHTML = "";
+    } else {
+      listEl.innerHTML = fails.failed
+        .map((f) => {
+          const badge = f.state === "gone" ? `<span class="pill pill-muted">已失效 404</span>` : `<span class="pill pill-warn">尝试 ${f.attempts} 次</span>`;
+          return `
+            <div class="fail-row" data-url="${esc(f.post_url || "")}" data-err="${esc(f.last_error || "")}">
+              <div class="row-main">
+                <div class="row-title">@${esc(f.author_handle || "unknown")} · ${esc(f.kind)}</div>
+                <div class="row-sub">${esc(f.last_error || "未知错误")}</div>
+              </div>
+              ${badge}
+            </div>
+          `;
+        })
+        .join("");
+      listEl.querySelectorAll(".fail-row").forEach((row) => {
+        row.addEventListener("click", () => {
+          const url = row.dataset.url;
+          if (url && confirm(`错误详情：\n${row.dataset.err}\n\n是否在浏览器打开原帖？`)) {
+            window.open(url, "_blank", "noopener,noreferrer");
+          }
+        });
+      });
+      renderPager($("failures-pager"), state.failuresPage, limit, fails.total, (p) => {
+        state.failuresPage = p;
+        loadMaintenance();
+      });
+    }
+
+    const bkEl = $("backups-list");
+    const bks = backups.backups || [];
+    bkEl.innerHTML = bks.length
+      ? bks
+          .map(
+            (b) => `
+            <div class="backup-row">
+              <div class="row-main">
+                <div class="row-title">${esc(b.name)}</div>
+                <div class="row-sub">${fmtBytes(b.size)}</div>
+              </div>
+              <button class="btn btn-ghost btn-sm" data-restore="${esc(b.name)}">恢复</button>
+            </div>
+          `
+          )
+          .join("")
+      : `<div class="muted small">还没有数据库备份。</div>`;
+    bkEl.querySelectorAll("[data-restore]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const name = btn.dataset.restore;
+        if (!confirm(`确定用备份 ${name} 覆盖当前数据库吗？系统会自动保留一份恢复前快照。`)) return;
+        try {
+          await api("/api/actions/restore", { method: "POST", body: JSON.stringify({ filename: name }) });
+          toast("正在恢复数据库备份…");
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
+    });
+
+    const v = status.insights && status.insights.verification;
+    $("verify-summary").textContent = v
+      ? `${fmtTime(v.at)} · 已核验 ${v.verified}/${v.indexed} · 缺失 ${v.missing} · 哈希不匹配 ${v.mismatched} · 待处理失败 ${v.failed}`
+      : "尚未校验过本地归档。";
+  }
+
+  function renderPager(container, page, limit, total, onPage) {
+    const pages = Math.max(1, Math.ceil((total || 0) / limit));
+    if (pages <= 1) {
+      container.innerHTML = "";
+      return;
+    }
+    container.innerHTML = `
+      <button class="btn btn-ghost btn-sm" id="pg-prev-${container.id}" ${page <= 0 ? "disabled" : ""}>上一页</button>
+      <span class="small muted">第 ${page + 1} / ${pages} 页</span>
+      <button class="btn btn-ghost btn-sm" id="pg-next-${container.id}" ${page + 1 >= pages ? "disabled" : ""}>下一页</button>
+    `;
+    $(`pg-prev-${container.id}`).onclick = () => onPage(page - 1);
+    $(`pg-next-${container.id}`).onclick = () => onPage(page + 1);
+  }
+
+  checkAuthAndBoot();
+})();
