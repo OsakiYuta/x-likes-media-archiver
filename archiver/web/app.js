@@ -623,7 +623,9 @@
       .map((i) => {
         const c = covers[i];
         if (!c) return `<div class="collage-slot"></div>`;
-        if (c.kind === "video") return `<div class="collage-slot">▶ 视频</div>`;
+        if (c.kind === "video") {
+          return `<div class="collage-slot collage-video" data-video-src="${esc(c.rel_path)}"></div>`;
+        }
         if (i > 0) return `<div class="collage-slot" data-defer-src="${esc(c.rel_path)}"></div>`;
         const priority = eagerFirstCover
           ? ' loading="eager" fetchpriority="high"'
@@ -665,6 +667,45 @@
       );
     }
     slots.forEach((el) => deferredObserver.observe(el));
+  }
+
+  // Videos get a real first-frame preview by attaching a muted <video> once
+  // the tile approaches the viewport; no server-side transcoding required.
+  let videoPreviewObserver = null;
+  function hydrateVideoPreviews(root) {
+    const slots = root.querySelectorAll("[data-video-src]");
+    if (!slots.length) return;
+    const attach = (el) => {
+      const rel = el.getAttribute("data-video-src");
+      if (!rel) return;
+      el.removeAttribute("data-video-src");
+      const video = document.createElement("video");
+      video.muted = true;
+      video.playsInline = true;
+      video.preload = "metadata";
+      video.tabIndex = -1;
+      video.setAttribute("aria-hidden", "true");
+      video.src = `/media/file?path=${encodeURIComponent(rel)}#t=0.1`;
+      video.addEventListener("loadeddata", () => el.classList.add("video-preview-ready"));
+      el.prepend(video);
+    };
+    if (!("IntersectionObserver" in window)) {
+      slots.forEach(attach);
+      return;
+    }
+    if (!videoPreviewObserver) {
+      videoPreviewObserver = new IntersectionObserver(
+        (entries) => {
+          entries.forEach((entry) => {
+            if (!entry.isIntersecting) return;
+            videoPreviewObserver.unobserve(entry.target);
+            attach(entry.target);
+          });
+        },
+        { rootMargin: "300px 0px" }
+      );
+    }
+    slots.forEach((el) => videoPreviewObserver.observe(el));
   }
 
   function renderAuthorCardHtml(a, eagerFirstCover) {
@@ -782,6 +823,7 @@
       // First paint only carries the leading cover of each card; the other
       // three arrive as the card approaches the viewport.
       hydrateDeferredCovers(grid);
+      hydrateVideoPreviews(grid);
 
       state.authorsHasMore = (state.authorsEndPage + 1) * AUTHORS_PAGE_SIZE < state.authorsTotal;
     } catch (err) {
@@ -954,11 +996,11 @@
     }
     if (m.kind === "video") {
       return `
-        <div class="media-tile" data-idx="${idx}">
+        <div class="media-tile media-tile-video" data-idx="${idx}" data-video-src="${esc(m.rel_path)}">
           <div class="media-video-placeholder">
-            <div class="play-circle">▶</div>
             <span class="small muted">${fmtBytes(m.byte_size)}</span>
           </div>
+          <div class="play-circle">▶</div>
           ${badge}
         </div>
       `;
@@ -976,6 +1018,7 @@
       tile.dataset.bound = "1";
       tile.addEventListener("click", () => openLightbox(Number(tile.dataset.idx)));
     });
+    hydrateVideoPreviews(grid);
   }
 
   function renderAuthorDetailMedia() {
