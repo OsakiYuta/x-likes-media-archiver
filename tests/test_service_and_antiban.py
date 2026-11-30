@@ -32,6 +32,30 @@ from archiver.storage import (
 
 
 class AntiBotAndStorageTests(unittest.TestCase):
+    def test_service_worker_cache_purge_removes_registrations_only(self):
+        from archiver.browser import purge_service_worker_cache
+
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp)
+            default = profile / "Default"
+            sw = default / "Service Worker" / "CacheStorage"
+            cache = default / "Cache"
+            code = default / "Code Cache"
+            cookies = default / "Cookies"
+            for target in (sw, cache, code):
+                target.mkdir(parents=True, exist_ok=True)
+                (target / "blob").write_bytes(b"x")
+            cookies.write_bytes(b"session")
+
+            purge_service_worker_cache(profile)
+
+            self.assertFalse((default / "Service Worker").exists())
+            # Blocking or wiping the JS cache stops the timeline from rendering,
+            # so only the Service Worker registration may be dropped.
+            self.assertTrue(cache.is_dir(), "普通缓存必须保留")
+            self.assertTrue(code.is_dir(), "JS 缓存必须保留")
+            self.assertTrue(cookies.is_file(), "登录 Cookie 必须保留")
+
     def test_cookie_parser_strips_prefix_and_sets_httponly_per_cookie(self):
         raw = "Cookie: auth_token=secret123; ct0=csrf456; twid=u%3D1\r\n"
         cookies = {c["name"]: c for c in parse_cookie_header(raw)}
@@ -188,7 +212,7 @@ class SchedulerAndWebhookTests(unittest.TestCase):
                 saved = svc.update_user_settings({"access_password": "__CLEAR__"})
                 self.assertFalse(saved["has_password"])
 
-    def test_legacy_localhost_setting_is_restored_to_lan(self):
+    def test_configured_listen_host_is_never_overridden(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             settings_path = root / "settings.json"
@@ -199,7 +223,94 @@ class SchedulerAndWebhookTests(unittest.TestCase):
                 patch("archiver.scheduler.APP_DIR", root),
             ):
                 svc = ArchiverService(start_scheduler=False)
-                self.assertEqual(svc.get_settings()["host"], DEFAULT_HOST)
+                self.assertEqual(svc.get_settings()["host"], "127.0.0.1")
+
+    def test_output_dir_lookup_does_not_query_scheduled_tasks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "archive"
+            settings_path = root / "settings.json"
+            settings_path.write_text(json.dumps({"output_dir": str(archive)}), encoding="utf-8")
+            with (
+                patch("archiver.config.APP_DIR", root),
+                patch("archiver.config.SETTINGS_PATH", settings_path),
+                patch("archiver.scheduler.APP_DIR", root),
+                patch(
+                    "archiver.scheduler.read_autostart_state",
+                    return_value={"registered": False},
+                ) as state_probe,
+            ):
+                svc = ArchiverService(start_scheduler=False)
+                state_probe.reset_mock()
+                self.assertEqual(svc.output_dir(), str(archive))
+                state_probe.assert_not_called()
+                svc.stop()
+
+    def test_autostart_toggle_uses_s4u_boot_task_and_reports_mode(self):
+        from archiver import startup
+
+        with (
+            patch.object(startup, "_run_powershell", return_value=(0, "boot")) as runner,
+            patch.object(startup, "invalidate_autostart_cache"),
+        ):
+            ok, message = startup.set_autostart(True)
+        self.assertTrue(ok)
+        self.assertIn("无需登录", message)
+        script = runner.call_args[0][0]
+        self.assertIn("-LogonType S4U", script)
+        self.assertIn("-AtStartup", script)
+
+        with (
+            patch.object(startup, "_run_powershell", return_value=(0, "existing-boot")),
+            patch.object(startup, "invalidate_autostart_cache"),
+        ):
+            ok, message = startup.set_autostart(True)
+        self.assertTrue(ok)
+        self.assertIn("无需登录", message)
+
+        with (
+            patch.object(startup, "_run_powershell", return_value=(0, "logon-interactive")),
+            patch.object(startup, "invalidate_autostart_cache"),
+        ):
+            ok, message = startup.set_autostart(True)
+        self.assertTrue(ok)
+        self.assertIn("需用户登录", message)
+
+    def test_disabling_autostart_never_unregisters_or_stops_the_task(self):
+        from archiver import startup
+
+        with (
+            patch.object(startup, "_run_powershell", return_value=(0, "disabled")) as runner,
+            patch.object(startup, "invalidate_autostart_cache"),
+        ):
+            ok, message = startup.set_autostart(False)
+        self.assertTrue(ok)
+        self.assertIn("不受影响", message)
+        script = runner.call_args[0][0]
+        self.assertIn("Disable-ScheduledTask", script)
+        self.assertNotIn("Unregister-ScheduledTask", script)
+        self.assertNotIn("Stop-ScheduledTask", script)
+
+    def test_autostart_state_reports_disabled_task_as_off(self):
+        from archiver import startup
+
+        disabled = "present|S4U|Disabled|XLikesMediaArchiverService\nabsent||||"
+        with patch.object(startup, "_run_powershell", return_value=(0, disabled)):
+            state = startup.read_autostart_state(cached=False)
+        self.assertTrue(state["registered"])
+        self.assertFalse(state["enabled"])
+        self.assertFalse(state["tray_registered"])
+
+        running = "present|S4U|Running|XLikesMediaArchiverService\npresent|Interactive|Ready|XLikesMediaArchiverTray"
+        with patch.object(startup, "_run_powershell", return_value=(0, running)):
+            state = startup.read_autostart_state(cached=False)
+        self.assertTrue(state["enabled"])
+        self.assertTrue(state["running"])
+        self.assertTrue(state["tray_registered"])
+
+        with patch.object(startup, "_run_powershell", return_value=(0, "absent||||")):
+            state = startup.read_autostart_state(cached=False)
+        self.assertFalse(state["registered"])
 
     def test_quiet_hours_and_jitter_schedule(self):
         self.assertTrue(is_in_quiet_hours(datetime(2026, 11, 29, 2, 30), "01:00", "08:00"))
@@ -384,6 +495,24 @@ class WebServerIntegrationTests(unittest.TestCase):
                     r_authors = client.get(f"{base}/api/authors", timeout=5)
                     self.assertEqual(r_authors.status_code, 200)
                     self.assertEqual(r_authors.json()["total"], 1)
+                    authors_etag = r_authors.headers.get("ETag")
+                    self.assertTrue(authors_etag)
+                    r_revalidated = client.get(
+                        f"{base}/api/authors",
+                        headers={"If-None-Match": authors_etag},
+                        timeout=5,
+                    )
+                    self.assertEqual(r_revalidated.status_code, 304)
+                    self.assertEqual(r_revalidated.headers.get("ETag"), authors_etag)
+                    self.assertEqual(
+                        client.get(f"{base}/api/authors?limit=abc", timeout=5).status_code, 400
+                    )
+                    self.assertEqual(
+                        client.get(f"{base}/api/authors/99?offset=x", timeout=5).status_code, 400
+                    )
+                    self.assertEqual(
+                        client.get(f"{base}/api/failures?limit=nope", timeout=5).status_code, 400
+                    )
 
                     r_star = client.put(f"{base}/api/authors/99/star", json={"starred": True}, timeout=5)
                     self.assertEqual(r_star.status_code, 200)
@@ -462,32 +591,57 @@ class AuthorGalleryFeatureTests(unittest.TestCase):
                 )
                 self.assertTrue(db.set_author_starred(str(1000000000000000000 + 5 * 7919), True))
                 self.assertFalse(db.set_author_starred("nonexistent", True))
+                self.assertEqual(
+                    db.connection.execute("PRAGMA synchronous").fetchone()[0],
+                    1,
+                )
+
+                # Starred-first & starred-only
+                starred_first = read_archive_authors(output, sort="starred", limit=10)
+                self.assertEqual(starred_first["starred_total"], 1)
+                self.assertEqual(starred_first["authors"][0]["author_handle"], "user_05")
+                only_starred = read_archive_authors(output, starred_only=True, limit=10)
+                self.assertEqual(only_starred["total"], 1)
+
+                # Random pagination with same seed is deterministic and disjoint
+                p1 = read_archive_authors(output, sort="random", seed=12345, limit=15, offset=0)
+                p2 = read_archive_authors(output, sort="random", seed=12345, limit=15, offset=15)
+                ids1 = [a["author_id"] for a in p1["authors"]]
+                ids2 = [a["author_id"] for a in p2["authors"]]
+                self.assertEqual(len(ids1), 15)
+                self.assertEqual(len(ids2), 15)
+                self.assertEqual(len(set(ids1) | set(ids2)), 30)
+
+                p1_other = read_archive_authors(output, sort="random", seed=99999, limit=15, offset=0)
+                self.assertNotEqual(ids1, [a["author_id"] for a in p1_other["authors"]])
+
+                # Insights without authors skips author aggregation
+                insights = read_archive_insights(output, include_authors=False)
+                self.assertTrue(insights["available"])
+                self.assertEqual(insights["authors"], [])
             finally:
                 db.close()
 
-            # Starred-first & starred-only
-            starred_first = read_archive_authors(output, sort="starred", limit=10)
-            self.assertEqual(starred_first["starred_total"], 1)
-            self.assertEqual(starred_first["authors"][0]["author_handle"], "user_05")
-            only_starred = read_archive_authors(output, starred_only=True, limit=10)
-            self.assertEqual(only_starred["total"], 1)
+    def test_thumbnail_generation_is_safe_under_concurrency(self):
+        from concurrent.futures import ThreadPoolExecutor
 
-            # Random pagination with same seed is deterministic and disjoint
-            p1 = read_archive_authors(output, sort="random", seed=12345, limit=15, offset=0)
-            p2 = read_archive_authors(output, sort="random", seed=12345, limit=15, offset=15)
-            ids1 = [a["author_id"] for a in p1["authors"]]
-            ids2 = [a["author_id"] for a in p2["authors"]]
-            self.assertEqual(len(ids1), 15)
-            self.assertEqual(len(ids2), 15)
-            self.assertEqual(len(set(ids1) | set(ids2)), 30)
+        from archiver.server import _get_or_create_thumbnail
 
-            p1_other = read_archive_authors(output, sort="random", seed=99999, limit=15, offset=0)
-            self.assertNotEqual(ids1, [a["author_id"] for a in p1_other["authors"]])
-
-            # Insights without authors skips author aggregation
-            insights = read_archive_insights(output, include_authors=False)
-            self.assertTrue(insights["available"])
-            self.assertEqual(insights["authors"], [])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "thumbs"
+            cache.mkdir()
+            source = root / "pic.jpg"
+            Image.new("RGB", (1600, 1200), color=(200, 80, 60)).save(source, format="JPEG")
+            with patch("archiver.server.THUMB_CACHE_DIR", cache):
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    results = list(
+                        pool.map(lambda _: _get_or_create_thumbnail(source, "pic.jpg"), range(8))
+                    )
+            self.assertTrue(all(path is not None for path in results))
+            self.assertEqual(len({str(path) for path in results}), 1)
+            self.assertEqual(len(list(cache.glob("*.jpg"))), 1)
+            self.assertEqual(list(cache.glob("*.tmp")), [])
 
 
 if __name__ == "__main__":

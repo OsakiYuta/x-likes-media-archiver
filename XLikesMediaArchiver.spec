@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('archiver/web', 'archiver/web'), ('archiver/assets', 'archiver/assets')]
+datas = [('archiver/web', 'archiver/web'), ('icon.ico', '.')]
 binaries = []
 hiddenimports = []
 tmp_ret = collect_all('PIL')

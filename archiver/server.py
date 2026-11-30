@@ -10,7 +10,9 @@ import queue
 import re
 import secrets
 import sys
+import threading
 import time
+import uuid
 from http import cookies as http_cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -35,6 +37,54 @@ from archiver.storage import (
 
 SESSION_COOKIE_NAME = "xla_session"
 SESSION_MAX_AGE_SECONDS = 30 * 24 * 3600
+
+# Bump when thumbnail geometry or encoding changes so stale cache files are not
+# served under the old dimensions.
+THUMBNAIL_VERSION = 2
+THUMBNAIL_SIZE = 360
+THUMBNAIL_QUALITY = 82
+
+_AUTHORS_CACHE_TTL_SECONDS = 8.0
+_AUTHORS_CACHE_MAX_ENTRIES = 64
+_authors_cache: dict[str, tuple[float, str, bytes]] = {}
+_authors_cache_lock = threading.Lock()
+
+
+def _database_version(database_path: Path) -> str:
+    """Cheap change token for the archive DB, including the WAL sidecar.
+
+    Writes land in the WAL first, so the main file's mtime can stay unchanged
+    while data is being appended; both files are part of the token.
+    """
+    parts: list[str] = []
+    for candidate in (database_path, database_path.with_name(database_path.name + "-wal")):
+        try:
+            stat = candidate.stat()
+            parts.append(f"{stat.st_mtime_ns}:{stat.st_size}")
+        except OSError:
+            parts.append("-")
+    return "|".join(parts)
+
+
+def _authors_cache_get(key: str) -> tuple[str, bytes] | None:
+    now = time.monotonic()
+    with _authors_cache_lock:
+        entry = _authors_cache.get(key)
+        if entry is None:
+            return None
+        expires_at, etag, body = entry
+        if expires_at < now:
+            _authors_cache.pop(key, None)
+            return None
+        return etag, body
+
+
+def _authors_cache_put(key: str, etag: str, body: bytes) -> None:
+    with _authors_cache_lock:
+        if len(_authors_cache) >= _AUTHORS_CACHE_MAX_ENTRIES:
+            for stale_key in list(_authors_cache)[: _AUTHORS_CACHE_MAX_ENTRIES // 4]:
+                _authors_cache.pop(stale_key, None)
+        _authors_cache[key] = (time.monotonic() + _AUTHORS_CACHE_TTL_SECONDS, etag, body)
 
 
 def resolve_web_root() -> Path:
@@ -98,12 +148,12 @@ def _parse_range_header(header_value: str, total_size: int) -> tuple[int, int] |
 
 
 def _get_or_create_thumbnail(file_path: Path, rel_path: str) -> Path | None:
-    """Generate and cache a 440px thumbnail for image files."""
+    """Generate and cache a small JPEG thumbnail for image files."""
     if file_path.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp", ".gif"}:
         return None
     stat = file_path.stat()
     cache_key = hashlib.sha1(
-        f"{rel_path}:{stat.st_mtime_ns}:{stat.st_size}".encode("utf-8")
+        f"v{THUMBNAIL_VERSION}:{rel_path}:{stat.st_mtime_ns}:{stat.st_size}".encode("utf-8")
     ).hexdigest()
     THUMB_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     cached = THUMB_CACHE_DIR / f"{cache_key}.jpg"
@@ -111,15 +161,27 @@ def _get_or_create_thumbnail(file_path: Path, rel_path: str) -> Path | None:
         return cached
     try:
         with Image.open(file_path) as img:
+            # JPEG decoders can downscale during decoding; this avoids decoding
+            # a full 4K frame just to shrink it to a card cover.
+            img.draft("RGB", (THUMBNAIL_SIZE, THUMBNAIL_SIZE))
             img = ImageOps.exif_transpose(img)
             if img.mode not in ("RGB", "L"):
                 img = img.convert("RGB")
             elif img.mode == "L":
                 img = img.convert("RGB")
-            img.thumbnail((440, 440), Image.Resampling.LANCZOS)
-            temp = cached.with_suffix(".jpg.tmp")
-            img.save(temp, format="JPEG", quality=84, optimize=True)
-            temp.replace(cached)
+            img.thumbnail((THUMBNAIL_SIZE, THUMBNAIL_SIZE), Image.Resampling.LANCZOS)
+            # A shared .tmp name lets two cold requests for the same image
+            # clobber each other; a unique staging file keeps the rename atomic.
+            temp = cached.with_name(f"{cached.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                img.save(temp, format="JPEG", quality=THUMBNAIL_QUALITY, optimize=True)
+                temp.replace(cached)
+            except Exception:
+                temp.unlink(missing_ok=True)
+                # Another thread may have won the race while we were encoding.
+                if cached.is_file():
+                    return cached
+                return None
         return cached
     except Exception:
         return None
@@ -227,9 +289,29 @@ class ArchiverRequestHandler(BaseHTTPRequestHandler):
         self._send_json(401, {"error": "需要访问密码，请先登录。"})
         return False
 
+    @staticmethod
+    def _query_int(
+        query: dict[str, list[str]],
+        key: str,
+        default: int,
+        *,
+        minimum: int = 0,
+        maximum: int | None = None,
+    ) -> int:
+        raw = query.get(key, [str(default)])[0]
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            raise ValueError(f"参数 {key} 必须是整数") from None
+        if maximum is not None:
+            value = min(maximum, value)
+        return max(minimum, value)
+
     def _output_dir(self) -> Path | None:
-        settings = self.server.service.get_settings()
-        text = str(settings.get("output_dir") or "").strip()
+        # Deliberately avoids get_settings(): that one probes scheduled-task
+        # state through a PowerShell subprocess, which is far too slow for a
+        # per-request path helper.
+        text = self.server.service.output_dir()
         return Path(text) if text else None
 
     def _safe_media_target(self, rel_path: str) -> Path | None:
@@ -285,11 +367,18 @@ class ArchiverRequestHandler(BaseHTTPRequestHandler):
             starred_only = query.get("starred_only", ["0"])[0].lower() in {"1", "true", "yes"}
             seed_raw = query.get("seed", [""])[0]
             seed = int(seed_raw) if seed_raw.lstrip("-").isdigit() else None
-            limit = min(200, max(1, int(query.get("limit", ["36"])[0])))
-            offset = max(0, int(query.get("offset", ["0"])[0]))
-            return self._send_json(
-                200,
-                read_archive_authors(
+            try:
+                limit = self._query_int(query, "limit", 36, minimum=1, maximum=200)
+                offset = self._query_int(query, "offset", 0, minimum=0)
+            except ValueError as exc:
+                return self._send_json(400, {"error": str(exc)})
+            cache_key = (
+                f"{_database_version(output / 'x_likes_archive.db')}"
+                f"|{q_text}|{sort}|{int(starred_only)}|{seed}|{limit}|{offset}"
+            )
+            cached = _authors_cache_get(cache_key)
+            if cached is None:
+                payload = read_archive_authors(
                     output,
                     query=q_text,
                     sort=sort,
@@ -298,8 +387,27 @@ class ArchiverRequestHandler(BaseHTTPRequestHandler):
                     limit=limit,
                     offset=offset,
                     include_covers=True,
-                ),
-            )
+                )
+                etag = '"' + hashlib.sha1(cache_key.encode("utf-8")).hexdigest()[:32] + '"'
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                _authors_cache_put(cache_key, etag, body)
+            else:
+                etag, body = cached
+            if self.headers.get("If-None-Match", "").strip() == etag:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "private, no-cache")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "private, no-cache")
+            self.send_header("ETag", etag)
+            self.end_headers()
+            self.wfile.write(body)
+            return
 
         if path.startswith("/api/authors/"):
             author_id = unquote(path[len("/api/authors/") :]).strip("/")
@@ -309,8 +417,11 @@ class ArchiverRequestHandler(BaseHTTPRequestHandler):
             if output is None:
                 return self._send_json(404, {"error": "尚未配置归档目录"})
             kind = query.get("kind", [""])[0] or None
-            limit = min(200, max(1, int(query.get("limit", ["60"])[0])))
-            offset = max(0, int(query.get("offset", ["0"])[0]))
+            try:
+                limit = self._query_int(query, "limit", 60, minimum=1, maximum=200)
+                offset = self._query_int(query, "offset", 0, minimum=0)
+            except ValueError as exc:
+                return self._send_json(400, {"error": str(exc)})
             try:
                 detail = read_author_detail(output, author_id, kind=kind, limit=limit, offset=offset)
             except ValueError as exc:
@@ -323,7 +434,7 @@ class ArchiverRequestHandler(BaseHTTPRequestHandler):
             output = self._output_dir()
             if output is None:
                 return self._send_json(200, {"available": False, "runs": [], "summary": {}})
-            insights = read_archive_insights(output)
+            insights = read_archive_insights(output, include_authors=False)
             runs = read_recent_runs(output, limit=40)
             return self._send_json(
                 200,
@@ -343,8 +454,11 @@ class ArchiverRequestHandler(BaseHTTPRequestHandler):
                 return self._send_json(200, {"available": False, "total": 0, "failed": []})
             state = query.get("state", ["failed"])[0]
             kind = query.get("kind", [""])[0] or None
-            limit = min(200, max(1, int(query.get("limit", ["60"])[0])))
-            offset = max(0, int(query.get("offset", ["0"])[0]))
+            try:
+                limit = self._query_int(query, "limit", 60, minimum=1, maximum=200)
+                offset = self._query_int(query, "offset", 0, minimum=0)
+            except ValueError as exc:
+                return self._send_json(400, {"error": str(exc)})
             try:
                 return self._send_json(
                     200,
@@ -502,6 +616,11 @@ class ArchiverRequestHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 return self._send_json(400, {"error": str(exc)})
 
+        if path == "/api/autostart":
+            enabled = bool(body.get("enabled", True))
+            ok, message = self.server.service.set_autostart(enabled)
+            return self._send_json(200 if ok else 400, {"ok": ok, "message": message})
+
         if path.startswith("/api/authors/") and path.endswith("/alias"):
             author_id = unquote(path[len("/api/authors/") : -len("/alias")]).strip("/")
             output = self._output_dir()
@@ -536,9 +655,11 @@ class ArchiverRequestHandler(BaseHTTPRequestHandler):
         if filename == "favicon.ico":
             from archiver.config import app_icon_file
 
-            ico = app_icon_file()
-            # This is both the browser favicon and the in-page brand image.
-            return self._send_bytes(200, "image/x-icon", ico.read_bytes(), cache="no-cache")
+            try:
+                payload = app_icon_file().read_bytes()
+            except (OSError, FileNotFoundError):
+                return self._send_json(404, {"error": "图标资源缺失"})
+            return self._send_bytes(200, "image/x-icon", payload, cache="no-cache")
         target = (self.server.web_root / filename).resolve()
         try:
             target.relative_to(self.server.web_root.resolve())
@@ -614,7 +735,36 @@ class ArchiverRequestHandler(BaseHTTPRequestHandler):
         thumb = _get_or_create_thumbnail(target, rel_path)
         if thumb is None:
             return self._send_json(404, {"error": "不支持生成缩略图"})
-        self._send_bytes(200, "image/jpeg", thumb.read_bytes(), cache="public, max-age=604800")
+        try:
+            stat = thumb.stat()
+        except OSError:
+            return self._send_json(404, {"error": "缩略图不可读"})
+        etag = f'"{thumb.name}"'
+        if self.headers.get("If-None-Match", "").strip() == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "public, max-age=604800")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "image/jpeg")
+        self.send_header("Content-Length", str(stat.st_size))
+        # The filename is a content hash of path+mtime+size, so the bytes for a
+        # given URL never change and the browser may keep them indefinitely.
+        self.send_header("Cache-Control", "public, max-age=604800, immutable")
+        self.send_header("ETag", etag)
+        self.send_header("Last-Modified", self.date_time_string(stat.st_mtime))
+        self.end_headers()
+        try:
+            with thumb.open("rb") as handle:
+                while True:
+                    chunk = handle.read(262144)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            return
 
     def _handle_sse(self) -> None:
         self.send_response(200)

@@ -20,6 +20,7 @@
     authorsQuery: "",
     authorsStarredOnly: false,
     authorsSeed: Math.floor(Math.random() * 1_000_000_000) + 1,
+    authorsScrollY: 0,
     currentAuthorId: null,
     currentAuthorStarred: false,
     authorDetailStartPage: 0,
@@ -30,7 +31,9 @@
     authorDetailReqSeq: 0,
     authorDetailKind: "",
     authorDetailMedia: [],
+    authorDetailAuthorId: null,
     lightboxIndex: -1,
+    pendingLightboxIndex: null,
     failuresPage: 0,
     failuresState: "failed",
   };
@@ -130,10 +133,52 @@
   });
 
   // ---- Boot & SSE ----
+  function parseRoute() {
+    const raw = window.location.hash.replace(/^#\/?/, "");
+    const parts = raw.split("/").filter(Boolean).map((part) => decodeURIComponent(part));
+    const view = ["sync", "authors", "runs", "maintenance"].includes(parts[0]) ? parts[0] : "sync";
+    const authorId = view === "authors" && parts[1] ? parts[1] : null;
+    const mediaIndex =
+      authorId && parts[2] === "media" && /^\d+$/.test(parts[3] || "") ? Number(parts[3]) : null;
+    return { view, authorId, mediaIndex };
+  }
+
+  function currentRoute() {
+    return {
+      view: state.view,
+      authorId: state.currentAuthorId || null,
+      lightbox: state.lightboxIndex >= 0 ? state.lightboxIndex : null,
+    };
+  }
+
+  function routePath(route) {
+    if (route.view !== "authors") return `#/${route.view}`;
+    if (!route.authorId) return "#/authors";
+    const base = `#/authors/${encodeURIComponent(route.authorId)}`;
+    return route.lightbox == null ? base : `${base}/media/${route.lightbox}`;
+  }
+
+  function syncRoute() {
+    history.replaceState(currentRoute(), "", routePath(currentRoute()));
+  }
+
+  function pushRoute() {
+    history.pushState(currentRoute(), "", routePath(currentRoute()));
+  }
+
   async function bootDashboard() {
-    await Promise.all([loadSettings(), loadStatus()]);
+    // Paint the routed view before the settings/status round-trips: the
+    // settings endpoint probes scheduled-task state and can take seconds.
     connectSSE();
+    const route = parseRoute();
+    state.view = route.view;
+    if (route.authorId) {
+      state.currentAuthorId = route.authorId;
+      state.pendingLightboxIndex = route.mediaIndex;
+    }
     switchView(state.view);
+    syncRoute();
+    await Promise.all([loadSettings(), loadStatus()]);
   }
 
   function connectSSE() {
@@ -257,7 +302,34 @@
     $("set-webhook").value = s.webhook_url || "";
     $("set-password").value = "";
     $("btn-clear-password").disabled = !s.has_password;
+    $("set-autostart").checked = Boolean(s.autostart_enabled);
+    const logonType = s.autostart_logon_type || "";
+    const trayReady = Boolean(s.tray_autostart_registered);
+    $("autostart-hint").textContent = !s.autostart_enabled
+      ? "当前未开启开机自动启动。"
+      : logonType === "S4U"
+        ? `已开启（S4U）：开机即运行，无需任何用户登录；${trayReady ? "登录后显示托盘图标" : "托盘任务未注册，仅服务自启"}`
+        : "已开启，但当前账户缺少 S4U 权限，仅在用户登录后运行。";
   }
+
+  $("set-autostart").addEventListener("change", async (e) => {
+    const enabled = e.target.checked;
+    e.target.disabled = true;
+    try {
+      const res = await api("/api/autostart", {
+        method: "PUT",
+        body: JSON.stringify({ enabled }),
+      });
+      toast(res.message);
+      await loadSettings();
+      await loadStatus();
+    } catch (err) {
+      e.target.checked = !enabled;
+      toast(err.message, true);
+    } finally {
+      e.target.disabled = false;
+    }
+  });
 
   $("settings-form").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -403,7 +475,7 @@
   });
 
   // ---- Navigation ----
-  function switchView(view) {
+  function switchView(view, options = {}) {
     state.view = view;
     document.querySelectorAll(".nav-pill").forEach((el) => {
       el.classList.toggle("active", el.dataset.view === view);
@@ -413,7 +485,7 @@
     });
     if (view === "authors") {
       if (state.currentAuthorId) {
-        if (state.authorDetailEndPage < 0) loadAuthorDetailReset(0);
+        if (!options.skipAuthorLoad && state.authorDetailEndPage < 0) loadAuthorDetailReset(0);
       } else if (state.authorsEndPage < 0) {
         loadAuthorsReset(0);
       }
@@ -425,7 +497,48 @@
   }
 
   document.querySelectorAll(".nav-pill").forEach((btn) => {
-    btn.addEventListener("click", () => switchView(btn.dataset.view));
+    btn.addEventListener("click", () => {
+      const view = btn.dataset.view;
+      const leavingDetail = view === "authors" && state.currentAuthorId;
+      if (view === state.view && !leavingDetail) return;
+      if (state.currentAuthorId) backToAuthorList();
+      switchView(view);
+      pushRoute();
+    });
+  });
+
+  let lastPopstateAt = 0;
+
+  function applyRoute(route) {
+    if (state.lightboxIndex >= 0) closeLightboxNow();
+    if (route.authorId) {
+      const changed =
+        route.authorId !== state.currentAuthorId || route.authorId !== state.authorDetailAuthorId;
+      state.currentAuthorId = route.authorId;
+      const needsLoad = changed || state.authorDetailEndPage < 0;
+      if (state.view !== "authors") switchView("authors", { skipAuthorLoad: true });
+      if (needsLoad) {
+        state.pendingLightboxIndex = route.lightbox;
+        loadAuthorDetailReset(0);
+      } else if (route.lightbox != null) {
+        state.pendingLightboxIndex = null;
+        if (!showLightboxAt(route.lightbox)) state.pendingLightboxIndex = route.lightbox;
+      }
+      return;
+    }
+    if (state.currentAuthorId) backToAuthorList();
+    switchView(route.view || "sync");
+  }
+
+  window.addEventListener("popstate", (event) => {
+    lastPopstateAt = Date.now();
+    applyRoute(event.state || parseRoute());
+  });
+
+  window.addEventListener("hashchange", () => {
+    if (Date.now() - lastPopstateAt < 100) return;
+    if (history.state && routePath(history.state) === location.hash) return;
+    applyRoute(parseRoute());
   });
 
   // ---- Authors Gallery & Detail ----
@@ -502,18 +615,63 @@
     btn.classList.toggle("btn-starred-active", state.authorsStarredOnly);
   }
 
-  function renderAuthorCardHtml(a) {
-    const title = a.author_alias || a.author_name || `@${a.author_handle}`;
+  // Render only the first cover eagerly. The remaining three are attached
+  // after first paint so a gallery page is not gated on ~96 image requests.
+  function collageSlotsHtml(a, eagerFirstCover) {
     const covers = a.covers || [];
-    const starred = Boolean(a.is_starred);
-    const slots = [0, 1, 2, 3]
+    return [0, 1, 2, 3]
       .map((i) => {
         const c = covers[i];
         if (!c) return `<div class="collage-slot"></div>`;
         if (c.kind === "video") return `<div class="collage-slot">▶ 视频</div>`;
-        return `<div class="collage-slot"><img loading="lazy" src="/media/thumb?path=${encodeURIComponent(c.rel_path)}" alt="" /></div>`;
+        if (i > 0) return `<div class="collage-slot" data-defer-src="${esc(c.rel_path)}"></div>`;
+        const priority = eagerFirstCover
+          ? ' loading="eager" fetchpriority="high"'
+          : ' loading="lazy"';
+        return `<div class="collage-slot"><img src="/media/thumb?path=${encodeURIComponent(c.rel_path)}" alt="" decoding="async"${priority} /></div>`;
       })
       .join("");
+  }
+
+  let deferredObserver = null;
+  function hydrateDeferredCovers(root) {
+    const slots = root.querySelectorAll("[data-defer-src]");
+    if (!slots.length) return;
+    const attach = (el) => {
+      const src = el.getAttribute("data-defer-src");
+      if (!src) return;
+      el.removeAttribute("data-defer-src");
+      const img = document.createElement("img");
+      img.loading = "lazy";
+      img.decoding = "async";
+      img.alt = "";
+      img.src = `/media/thumb?path=${encodeURIComponent(src)}`;
+      el.appendChild(img);
+    };
+    if (!("IntersectionObserver" in window)) {
+      slots.forEach(attach);
+      return;
+    }
+    if (!deferredObserver) {
+      deferredObserver = new IntersectionObserver(
+        (entries) => {
+          entries.forEach((entry) => {
+            if (!entry.isIntersecting) return;
+            deferredObserver.unobserve(entry.target);
+            attach(entry.target);
+          });
+        },
+        { rootMargin: "600px 0px" }
+      );
+    }
+    slots.forEach((el) => deferredObserver.observe(el));
+  }
+
+  function renderAuthorCardHtml(a, eagerFirstCover) {
+    const title = a.author_alias || a.author_name || `@${a.author_handle}`;
+    const covers = a.covers || [];
+    const starred = Boolean(a.is_starred);
+    const slots = collageSlotsHtml(a, eagerFirstCover);
     return `
       <div class="author-card" data-author-id="${esc(a.author_id)}">
         <button type="button" class="author-star-btn ${starred ? "starred" : ""}" data-star-id="${esc(a.author_id)}" data-starred="${starred ? "1" : "0"}" title="${starred ? "取消星标" : "星标此作者"}">${starred ? "★" : "☆"}</button>
@@ -607,7 +765,9 @@
         return;
       }
 
-      const html = list.map(renderAuthorCardHtml).join("");
+      const html = list
+        .map((a, idx) => renderAuthorCardHtml(a, mode === "replace" && idx < 8))
+        .join("");
       if (mode === "replace") {
         grid.innerHTML = html;
         state.authorsStartPage = pageIndex;
@@ -619,6 +779,9 @@
         grid.insertAdjacentHTML("afterbegin", html);
         state.authorsStartPage = Math.min(state.authorsStartPage, pageIndex);
       }
+      // First paint only carries the leading cover of each card; the other
+      // three arrive as the card approaches the viewport.
+      hydrateDeferredCovers(grid);
 
       state.authorsHasMore = (state.authorsEndPage + 1) * AUTHORS_PAGE_SIZE < state.authorsTotal;
     } catch (err) {
@@ -642,9 +805,12 @@
     }
     const card = e.target.closest(".author-card");
     if (card) {
+      state.authorsScrollY = window.scrollY;
       state.currentAuthorId = card.dataset.authorId;
       state.authorDetailKind = "";
+      state.pendingLightboxIndex = null;
       loadAuthorDetailReset(0);
+      pushRoute();
     }
   });
 
@@ -710,13 +876,24 @@
     detailObserver.observe($("detail-sentinel"));
   }
 
-  $("btn-back-authors").addEventListener("click", () => {
+  function backToAuthorList() {
     state.authorDetailReqSeq += 1;
     state.currentAuthorId = null;
+    state.pendingLightboxIndex = null;
     $("authors-list-view").classList.remove("hidden");
     $("author-detail-view").classList.add("hidden");
     if (state.authorsEndPage < 0) {
       loadAuthorsReset(0);
+    } else {
+      window.scrollTo({ top: state.authorsScrollY || 0 });
+    }
+  }
+
+  $("btn-back-authors").addEventListener("click", () => {
+    if (history.state && history.state.authorId) {
+      history.back();
+    } else {
+      backToAuthorList();
     }
   });
 
@@ -770,40 +947,67 @@
     }
   }
 
+  function mediaTileHtml(m, idx) {
+    const badge = `<span class="media-badge">${m.kind === "video" ? "MP4" : "IMG"}</span>`;
+    if (!m.rel_path || !m.exists) {
+      return `<div class="media-tile" data-idx="${idx}"><div class="media-video-placeholder"><span>文件缺失</span><span class="small muted">${esc(m.filename)}</span></div>${badge}</div>`;
+    }
+    if (m.kind === "video") {
+      return `
+        <div class="media-tile" data-idx="${idx}">
+          <div class="media-video-placeholder">
+            <div class="play-circle">▶</div>
+            <span class="small muted">${fmtBytes(m.byte_size)}</span>
+          </div>
+          ${badge}
+        </div>
+      `;
+    }
+    return `
+      <div class="media-tile" data-idx="${idx}">
+        <img loading="lazy" decoding="async" src="/media/thumb?path=${encodeURIComponent(m.rel_path)}" alt="${esc(m.filename)}" />
+        ${badge}
+      </div>
+    `;
+  }
+
+  function bindMediaTiles(grid) {
+    grid.querySelectorAll(".media-tile:not([data-bound])").forEach((tile) => {
+      tile.dataset.bound = "1";
+      tile.addEventListener("click", () => openLightbox(Number(tile.dataset.idx)));
+    });
+  }
+
   function renderAuthorDetailMedia() {
     const grid = $("detail-media-grid");
     if (!state.authorDetailMedia.length) {
       grid.innerHTML = `<div class="panel muted">没有可展示的媒体文件。</div>`;
       return;
     }
-    grid.innerHTML = state.authorDetailMedia
-      .map((m, idx) => {
-        const badge = `<span class="media-badge">${m.kind === "video" ? "MP4" : "IMG"}</span>`;
-        if (!m.rel_path || !m.exists) {
-          return `<div class="media-tile" data-idx="${idx}"><div class="media-video-placeholder"><span>文件缺失</span><span class="small muted">${esc(m.filename)}</span></div>${badge}</div>`;
-        }
-        if (m.kind === "video") {
-          return `
-            <div class="media-tile" data-idx="${idx}">
-              <div class="media-video-placeholder">
-                <div class="play-circle">▶</div>
-                <span class="small muted">${fmtBytes(m.byte_size)}</span>
-              </div>
-              ${badge}
-            </div>
-          `;
-        }
-        return `
-          <div class="media-tile" data-idx="${idx}">
-            <img loading="lazy" src="/media/thumb?path=${encodeURIComponent(m.rel_path)}" alt="${esc(m.filename)}" />
-            ${badge}
-          </div>
-        `;
-      })
-      .join("");
-    grid.querySelectorAll(".media-tile").forEach((tile) => {
-      tile.addEventListener("click", () => openLightbox(Number(tile.dataset.idx)));
-    });
+    grid.innerHTML = state.authorDetailMedia.map((m, idx) => mediaTileHtml(m, idx)).join("");
+    bindMediaTiles(grid);
+  }
+
+  // Append/prepend only the new tiles. Re-rendering the whole grid on every
+  // page turn rebuilt all existing <img> nodes and made scrolling jump.
+  function appendAuthorDetailMedia(items, prepend) {
+    const grid = $("detail-media-grid");
+    if (!items.length) return;
+    if (!grid.querySelector(".media-tile")) {
+      renderAuthorDetailMedia();
+      return;
+    }
+    const start = prepend ? 0 : state.authorDetailMedia.length - items.length;
+    const html = items.map((m, i) => mediaTileHtml(m, start + i)).join("");
+    if (prepend) {
+      grid.insertAdjacentHTML("afterbegin", html);
+      grid.querySelectorAll(".media-tile").forEach((tile, index) => {
+        tile.dataset.idx = String(index);
+      });
+    } else {
+      grid.insertAdjacentHTML("beforeend", html);
+    }
+    bindMediaTiles(grid);
   }
 
   async function loadAuthorDetailReset(startPage = 0) {
@@ -861,15 +1065,26 @@
         state.authorDetailMedia = media;
         state.authorDetailStartPage = pageIndex;
         state.authorDetailEndPage = pageIndex;
+        state.authorDetailAuthorId = authorId;
+        renderAuthorDetailMedia();
+        if (state.pendingLightboxIndex != null) {
+          const pending = state.pendingLightboxIndex;
+          state.pendingLightboxIndex = null;
+          if (pending >= 0 && pending < state.authorDetailMedia.length) {
+            showLightboxAt(pending);
+            syncRoute();
+          }
+        }
       } else if (mode === "append") {
         state.authorDetailMedia.push(...media);
         state.authorDetailEndPage = Math.max(state.authorDetailEndPage, pageIndex);
+        appendAuthorDetailMedia(media, false);
       } else if (mode === "prepend") {
         state.authorDetailMedia.unshift(...media);
         state.authorDetailStartPage = Math.min(state.authorDetailStartPage, pageIndex);
+        appendAuthorDetailMedia(media, true);
       }
       state.authorDetailHasMore = (state.authorDetailEndPage + 1) * AUTHOR_DETAIL_PAGE_SIZE < state.authorDetailTotal;
-      renderAuthorDetailMedia();
     } catch (err) {
       if (seq === state.authorDetailReqSeq) toast(err.message, true);
     } finally {
@@ -881,8 +1096,8 @@
   }
 
   // ---- Lightbox ----
-  function openLightbox(idx) {
-    if (idx < 0 || idx >= state.authorDetailMedia.length) return;
+  function showLightboxAt(idx) {
+    if (idx < 0 || idx >= state.authorDetailMedia.length) return false;
     state.lightboxIndex = idx;
     const item = state.authorDetailMedia[idx];
     const stage = $("lb-stage");
@@ -899,27 +1114,87 @@
     $("lb-x-link").href = item.post_url || "#";
     $("lb-raw-link").href = fileUrl;
     $("lightbox").classList.remove("hidden");
+    document.body.classList.add("lb-open");
+    showLightboxHintOnce();
+    return true;
   }
 
-  function closeLightbox() {
+  function openLightbox(idx) {
+    if (!showLightboxAt(idx)) return;
+    pushRoute();
+  }
+
+  function navigateLightbox(delta) {
+    const next = state.lightboxIndex + delta;
+    if (next < 0 || next >= state.authorDetailMedia.length) return;
+    showLightboxAt(next);
+    syncRoute();
+  }
+
+  function closeLightboxNow() {
     $("lb-stage").innerHTML = "";
     $("lightbox").classList.add("hidden");
+    $("lightbox").classList.remove("chrome-hidden");
+    document.body.classList.remove("lb-open");
     state.lightboxIndex = -1;
   }
 
+  function closeLightbox() {
+    if ($("lightbox").classList.contains("hidden")) return;
+    if (history.state && history.state.lightbox != null) {
+      history.back();
+    } else {
+      closeLightboxNow();
+    }
+  }
+
   $("lb-close").addEventListener("click", closeLightbox);
-  $("lb-prev").addEventListener("click", () => {
-    if (state.lightboxIndex > 0) openLightbox(state.lightboxIndex - 1);
-  });
-  $("lb-next").addEventListener("click", () => {
-    if (state.lightboxIndex + 1 < state.authorDetailMedia.length) openLightbox(state.lightboxIndex + 1);
-  });
+  $("lb-prev").addEventListener("click", () => navigateLightbox(-1));
+  $("lb-next").addEventListener("click", () => navigateLightbox(1));
+
   document.addEventListener("keydown", (e) => {
     if ($("lightbox").classList.contains("hidden")) return;
     if (e.key === "Escape") closeLightbox();
-    else if (e.key === "ArrowLeft" && state.lightboxIndex > 0) openLightbox(state.lightboxIndex - 1);
-    else if (e.key === "ArrowRight" && state.lightboxIndex + 1 < state.authorDetailMedia.length) openLightbox(state.lightboxIndex + 1);
+    else if (e.key === "ArrowLeft") navigateLightbox(-1);
+    else if (e.key === "ArrowRight") navigateLightbox(1);
   });
+
+  // Immersive chrome: tap toggles controls, horizontal swipe flips media,
+  // downward swipe closes. Buttons/video keep their native behavior.
+  let lbPointerStart = null;
+  const lightboxEl = $("lightbox");
+  lightboxEl.addEventListener("pointerdown", (e) => {
+    if (e.target.closest("button, a, input, video")) return;
+    lbPointerStart = { x: e.clientX, y: e.clientY, t: performance.now() };
+  });
+  lightboxEl.addEventListener("pointerup", (e) => {
+    if (!lbPointerStart) return;
+    const start = lbPointerStart;
+    lbPointerStart = null;
+    const dx = e.clientX - start.x;
+    const dy = e.clientY - start.y;
+    const dt = performance.now() - start.t;
+    if (Math.abs(dx) < 12 && Math.abs(dy) < 12 && dt < 400) {
+      lightboxEl.classList.toggle("chrome-hidden");
+    } else if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+      navigateLightbox(dx < 0 ? 1 : -1);
+    } else if (dy > 100 && Math.abs(dy) > Math.abs(dx) * 1.4) {
+      closeLightbox();
+    }
+  });
+  lightboxEl.addEventListener("pointercancel", () => {
+    lbPointerStart = null;
+  });
+
+  let lightboxHintShown = false;
+  function showLightboxHintOnce() {
+    if (lightboxHintShown) return;
+    lightboxHintShown = true;
+    const hint = $("lb-hint");
+    if (!hint) return;
+    hint.classList.add("visible");
+    setTimeout(() => hint.classList.remove("visible"), 3200);
+  }
 
   // ---- Runs ----
   $("btn-refresh-runs").addEventListener("click", loadRuns);

@@ -32,6 +32,7 @@ from archiver.config import (
     update_settings,
 )
 from archiver.notifier import send_webhook_notification
+from archiver.startup import read_autostart_state, set_autostart
 from archiver.storage import ensure_database_upgraded, read_archive_insights
 
 SCHEDULER_TICK_SECONDS = 15
@@ -117,6 +118,11 @@ class ArchiverService:
         if self._settings.get("output_dir"):
             ensure_database_upgraded(Path(str(self._settings["output_dir"])))
 
+        try:
+            self._reconcile_autostart_flag()
+        except Exception as exc:
+            append_log_file(f"开机启动状态同步失败：{exc}")
+
         if self._settings.get("auto_enabled") and not self._settings.get("risk_paused"):
             self._schedule_next_unlocked()
 
@@ -173,11 +179,42 @@ class ArchiverService:
             self._logs.append(stamped)
         self._broadcast("log", {"line": stamped})
 
+    def output_dir(self) -> str:
+        """Return the configured archive directory without querying OS task state."""
+        with self._lock:
+            return str(self._settings.get("output_dir") or "").strip()
+
     def get_settings(self) -> dict[str, Any]:
         with self._lock:
             data = dict(self._settings)
         data["has_password"] = bool(data.pop("access_password_hash", ""))
+        autostart = read_autostart_state()
+        data["autostart_registered"] = bool(autostart.get("registered"))
+        data["autostart_enabled"] = bool(data.get("autostart_enabled"))
+        data["autostart_logon_type"] = (
+            str(autostart.get("logon_type") or "") if autostart.get("registered") else ""
+        )
+        data["tray_autostart_registered"] = bool(autostart.get("tray_registered"))
         return data
+
+    def _reconcile_autostart_flag(self) -> None:
+        """Align the persisted flag with the registered task on service start."""
+        autostart = read_autostart_state(cached=False)
+        registered = bool(autostart.get("registered"))
+        live_enabled = registered and bool(autostart.get("enabled"))
+        with self._lock:
+            current = bool(self._settings.get("autostart_enabled"))
+            if not registered and current:
+                self._settings = update_settings({"autostart_enabled": False})
+            elif live_enabled and not current:
+                self._settings = update_settings({"autostart_enabled": True})
+
+    def set_autostart(self, enabled: bool) -> tuple[bool, str]:
+        ok, message = set_autostart(enabled)
+        if ok:
+            with self._lock:
+                self._settings = update_settings({"autostart_enabled": bool(enabled)})
+        return ok, message
 
     def update_user_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
         clean: dict[str, Any] = {}
@@ -563,6 +600,27 @@ class ArchiverService:
             proc.stdin.write(json.dumps(payload, ensure_ascii=False))
             proc.stdin.close()
 
+            # Drain stderr concurrently: reading stdout to EOF first can
+            # deadlock when the child fills the stderr pipe (~64KB).
+            stderr_chunks: list[str] = []
+
+            def drain_stderr() -> None:
+                assert proc is not None and proc.stderr is not None
+                try:
+                    for err_line in proc.stderr:
+                        stderr_chunks.append(err_line)
+                        if len(stderr_chunks) > 400:
+                            del stderr_chunks[:200]
+                except (OSError, ValueError):
+                    pass
+
+            stderr_reader: threading.Thread | None = None
+            if proc.stderr is not None:
+                stderr_reader = threading.Thread(
+                    target=drain_stderr, daemon=True, name="worker-stderr-reader"
+                )
+                stderr_reader.start()
+
             assert proc.stdout is not None
             for line in proc.stdout:
                 line = line.strip()
@@ -579,8 +637,10 @@ class ArchiverService:
                 elif msg_type in {"result", "risk_control", "cancelled", "error"}:
                     final_event = msg
 
-            stderr_text = proc.stderr.read().strip() if proc.stderr else ""
             exit_code = proc.wait()
+            if stderr_reader is not None:
+                stderr_reader.join(timeout=2)
+            stderr_text = "".join(stderr_chunks).strip()
             if timed_out.is_set():
                 final_event = {
                     "type": "error",

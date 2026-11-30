@@ -9,6 +9,9 @@ from ctypes import wintypes
 from pathlib import Path
 from typing import Callable
 
+from archiver.config import APP_TITLE
+from archiver.startup import is_autostart_enabled, set_autostart
+
 WM_DESTROY = 0x0002
 WM_CLOSE = 0x0010
 WM_COMMAND = 0x0111
@@ -26,10 +29,12 @@ LR_LOADFROMFILE = 0x0010
 LR_DEFAULTSIZE = 0x0040
 MF_STRING = 0x0000
 MF_SEPARATOR = 0x0800
+CS_DBLCLKS = 0x0008
 TPM_RIGHTBUTTON = 0x0002
 TPM_BOTTOMALIGN = 0x0020
 MENU_OPEN = 1001
 MENU_EXIT = 1002
+MENU_AUTOSTART = 1003
 _WPARAM = ctypes.c_size_t
 _LPARAM = ctypes.c_ssize_t
 _LRESULT = ctypes.c_ssize_t
@@ -136,6 +141,15 @@ class ServiceTray:
         if self._thread is not None and self._thread is not threading.current_thread():
             self._thread.join(timeout=2)
 
+    def wait(self) -> None:
+        """Block until the message loop ends (used by the standalone tray process)."""
+        while self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=0.5)
+
+    @property
+    def thread(self) -> threading.Thread | None:
+        return self._thread
+
     def _notify_data(self) -> _NotifyIconData:
         data = _NotifyIconData()
         data.cbSize = ctypes.sizeof(data)
@@ -144,11 +158,25 @@ class ServiceTray:
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
         data.uCallbackMessage = WM_TRAYICON
         data.hIcon = self._hicon
-        data.szTip = "X 媒体下载器"
+        data.szTip = APP_TITLE
         return data
 
     def _open_console(self) -> None:
         threading.Thread(target=self._on_open, name="x-likes-open-console", daemon=True).start()
+
+    def _autostart_is_on(self) -> bool:
+        try:
+            return is_autostart_enabled()
+        except Exception:
+            return False
+
+    def _toggle_autostart(self) -> None:
+        def work() -> None:
+            ok, message = set_autostart(not self._autostart_is_on())
+            if self._on_error is not None and not ok:
+                self._on_error(message)
+
+        threading.Thread(target=work, name="x-likes-toggle-autostart", daemon=True).start()
 
     def _exit_service(self) -> None:
         self._remove_icon()
@@ -167,8 +195,10 @@ class ServiceTray:
             return
         try:
             user32.AppendMenuW(menu, MF_STRING, MENU_OPEN, "打开 Web 控制台")
+            autostart = "关闭开机启动" if self._autostart_is_on() else "开启开机启动"
+            user32.AppendMenuW(menu, MF_STRING, MENU_AUTOSTART, autostart)
             user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
-            user32.AppendMenuW(menu, MF_STRING, MENU_EXIT, "退出 X 媒体下载器")
+            user32.AppendMenuW(menu, MF_STRING, MENU_EXIT, f"退出 {APP_TITLE}")
             point = wintypes.POINT()
             user32.GetCursorPos(ctypes.byref(point))
             user32.SetForegroundWindow(self._hwnd)
@@ -191,6 +221,9 @@ class ServiceTray:
                 return 0
             if command == MENU_EXIT:
                 self._exit_service()
+                return 0
+            if command == MENU_AUTOSTART:
+                self._toggle_autostart()
                 return 0
         elif message == WM_DESTROY:
             self._remove_icon()
@@ -259,6 +292,7 @@ class ServiceTray:
             self._window_proc = _WndProc(self._window_proc_callback)
             instance = kernel32.GetModuleHandleW(None)
             window_class = _WndClass()
+            window_class.style = CS_DBLCLKS
             window_class.lpfnWndProc = self._window_proc
             window_class.hInstance = instance
             window_class.lpszClassName = self._class_name

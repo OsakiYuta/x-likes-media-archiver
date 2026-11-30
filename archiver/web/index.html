@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>X 点赞媒体归档器 · 画廊控制台</title>
   <link rel="icon" href="/favicon.ico?v=20261129" />
   <link rel="stylesheet" href="/styles.css" />
@@ -221,6 +221,17 @@
                   <button type="button" id="btn-clear-password" class="btn btn-ghost">移除密码</button>
                 </div>
               </div>
+              <div class="switch-row">
+                <div>
+                  <div class="switch-title">开机自动启动</div>
+                  <div class="switch-sub">注册 Windows 计划任务，无需登录桌面也能在开机后运行后台服务</div>
+                </div>
+                <label class="switch">
+                  <input id="set-autostart" type="checkbox" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+              <div id="autostart-hint" class="muted small"></div>
             </div>
           </form>
         </div>
@@ -438,6 +449,7 @@
         <a id="lb-raw-link" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-primary btn-sm">打开原文件</a>
       </div>
     </div>
+    <div id="lb-hint" class="lb-hint">点按画面显示 / 隐藏控件 · 左右滑动切换</div>
   </div>
 
   <div id="toast-container" class="toast-container"></div>

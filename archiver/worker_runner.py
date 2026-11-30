@@ -128,12 +128,16 @@ def run_worker_cli(action: str) -> int:
             return 0
 
         if action == "backup":
+            if cancel_event.is_set():
+                raise DownloadCancelled("任务已取消")
             output_dir = Path(str(payload["output_dir"]))
             target = backup_database(output_dir)
             _emit("result", data={"target": str(target)})
             return 0
 
         if action == "restore":
+            if cancel_event.is_set():
+                raise DownloadCancelled("任务已取消")
             output_dir = Path(str(payload["output_dir"]))
             backup_path = Path(str(payload["backup_path"]))
             restore_database(output_dir, backup_path)

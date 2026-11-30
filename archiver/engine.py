@@ -9,14 +9,23 @@ from pathlib import Path
 from typing import Any, Callable
 
 import requests
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
-from archiver.browser import extract_user_agent, human_scroll_step, launch_x_browser
+from archiver.browser import (
+    detect_login_state,
+    extract_user_agent,
+    human_scroll_step,
+    launch_x_browser,
+    purge_service_worker_cache,
+)
 from archiver.config import (
     BROWSER_WAIT_SLICE_MS,
     DEFAULT_EARLY_STOP_CONSECUTIVE,
+    MAX_CONSECUTIVE_MEDIA_ACCESS_DENIED,
     MEDIA_DELAY_RANGE,
     NAVIGATION_TIMEOUT_MS,
+    PROFILE_DIR,
     app_path,
 )
 from archiver.downloader import (
@@ -28,6 +37,7 @@ from archiver.downloader import (
 from archiver.errors import (
     AccessDeniedError,
     DownloadCancelled,
+    LikesDataUnavailableError,
     LoginRequiredError,
     RiskControlError,
     media_download_risk_error,
@@ -182,7 +192,7 @@ class LikesArchiver:
                             self.log(f"下载失败 {target.name}: {exc}")
                             if status_code == 403:
                                 access_denied_streak += 1
-                                if access_denied_streak >= 2:
+                                if access_denied_streak >= MAX_CONSECUTIVE_MEDIA_ACCESS_DENIED:
                                     raise AccessDeniedError(
                                         f"媒体连续收到 {access_denied_streak} 次 403，已停止本轮任务以保护账号。"
                                     ) from exc
@@ -223,6 +233,7 @@ class LikesArchiver:
                 api_status_counts: dict[int, int] = {}
                 graphql_errors: list[dict[str, Any]] = []
                 parse_failures = 0
+                seen_graphql_urls: list[str] = []
                 self.log("启动已登录的浏览器会话…")
                 with sync_playwright() as playwright:
                     context = launch_x_browser(
@@ -240,6 +251,10 @@ class LikesArchiver:
                     def capture_request(request: Any) -> None:
                         nonlocal next_request_order
                         url = request.url
+                        if "/i/api/graphql/" in url and seen_graphql_urls is not None:
+                            if len(seen_graphql_urls) < 12 and url not in seen_graphql_urls:
+                                seen_graphql_urls.append(url)
+                                self.log(f"观测到 GraphQL 请求: {url.split('/i/api/graphql/')[-1][:90]}")
                         if "/i/api/graphql/" not in url or "Likes" not in url:
                             return
                         key = likes_request_key(request)
@@ -291,11 +306,25 @@ class LikesArchiver:
                     page.on("response", capture_response)
                     try:
                         self.log(f"打开 @{self.username} 的点赞页…")
-                        page.goto(
-                            f"https://x.com/{self.username}/likes",
-                            wait_until="domcontentloaded",
-                            timeout=NAVIGATION_TIMEOUT_MS,
-                        )
+                        try:
+                            page.goto(
+                                f"https://x.com/{self.username}/likes",
+                                wait_until="domcontentloaded",
+                                timeout=NAVIGATION_TIMEOUT_MS,
+                            )
+                        except PlaywrightError as exc:
+                            if "Download is starting" not in str(exc):
+                                raise
+                            # The page answered the navigation with a download.
+                            # Drop the stale site cache and reload once so a
+                            # single bad browser state cannot fail the run.
+                            self.log("页面被当作下载处理，正在清理站点缓存后重试一次…")
+                            purge_service_worker_cache(PROFILE_DIR)
+                            page.goto(
+                                f"https://x.com/{self.username}/likes",
+                                wait_until="domcontentloaded",
+                                timeout=NAVIGATION_TIMEOUT_MS,
+                            )
                         ua = extract_user_agent(page)
                         if ua:
                             self.detected_user_agent = ua
@@ -360,6 +389,42 @@ class LikesArchiver:
                         selected = merge_likes_pages(likes_pages)
                         if self.max_posts:
                             selected = selected[: self.max_posts]
+                        if not selected and not self.cancelled.is_set() and not likes_pages:
+                            # No timeline request was ever seen. Give the page
+                            # one clean reload with a fresh Service Worker scope
+                            # before reporting that the session is unusable.
+                            self.log("未捕获到点赞时间线，正在清理站点缓存后重新加载一次…")
+                            purge_service_worker_cache(PROFILE_DIR)
+                            try:
+                                page.goto(
+                                    "https://x.com/home",
+                                    wait_until="domcontentloaded",
+                                    timeout=NAVIGATION_TIMEOUT_MS,
+                                )
+                                self._wait_for_page(page, 2_500)
+                                page.goto(
+                                    f"https://x.com/{self.username}/likes",
+                                    wait_until="domcontentloaded",
+                                    timeout=NAVIGATION_TIMEOUT_MS,
+                                )
+                                self._wait_for_page(page, 4_000)
+                            except PlaywrightError as exc:
+                                self.log(f"重新加载失败: {exc}")
+                            selected = merge_likes_pages(likes_pages)
+                            if self.max_posts:
+                                selected = selected[: self.max_posts]
+                            self.log(f"重新加载后已发现 {len(selected)} 条点赞帖子。")
+                        if not selected and not self.cancelled.is_set() and not likes_pages:
+                            # Still no timeline request at all: the page never
+                            # reached the signed-in app shell. This is a broken
+                            # or expired session, not a risk-control signal, so
+                            # it must not pause automatic archiving.
+                            login_marker = detect_login_state(page)
+                            self.log(f"页面登录状态诊断：{login_marker}；页面地址 {page.url[:80]}")
+                            raise RuntimeError(
+                                f"页面已打开但未渲染出 X 时间线（诊断：{login_marker}）。"
+                                "请确认账号与网络正常，或重新导入 Cookie 后重试。"
+                            )
                         if not self.cancelled.is_set():
                             challenge = risk_error()
                             if challenge is not None:

@@ -146,6 +146,9 @@ class ArchiveDatabase:
         self.path = output_dir / "x_likes_archive.db"
         self.connection = sqlite3.connect(self.path)
         self.connection.execute("PRAGMA journal_mode=WAL")
+        # WAL + NORMAL keeps commits crash-safe for the application while
+        # avoiding an fsync per SQL statement on spinning disks.
+        self.connection.execute("PRAGMA synchronous=NORMAL")
         self.connection.execute("PRAGMA foreign_keys=ON")
         self.connection.execute("PRAGMA busy_timeout=5000")
         self.connection.executescript(
@@ -1254,11 +1257,19 @@ def backup_database(output_dir: Path) -> Path:
         try:
             target_dir = backup_dir_for(output_dir)
             target = _next_backup_path(target_dir)
-            destination = sqlite3.connect(target)
+            # Stage under a .tmp name: a cancelled or killed backup must never
+            # leave a truncated .db that shows up in the backups list.
+            staging = target.with_name(f"{target.name}.{uuid.uuid4().hex}.tmp")
             try:
-                source.backup(destination)
-            finally:
-                destination.close()
+                destination = sqlite3.connect(staging)
+                try:
+                    source.backup(destination)
+                finally:
+                    destination.close()
+                staging.replace(target)
+            except Exception:
+                staging.unlink(missing_ok=True)
+                raise
         finally:
             source.close()
         rotation = [path for path in list_backups(output_dir) if "_before_restore" not in path.name]
@@ -1302,12 +1313,19 @@ def restore_database(output_dir: Path, backup_path: Path) -> None:
                 finally:
                     current.close()
                 rollback = _next_backup_path(backup_dir_for(output_dir), label="_before_restore")
+                rollback_tmp = rollback.with_name(f"{rollback.name}.{uuid.uuid4().hex}.tmp")
                 source = sqlite3.connect(target)
-                destination = sqlite3.connect(rollback)
                 try:
-                    source.backup(destination)
+                    destination = sqlite3.connect(rollback_tmp)
+                    try:
+                        source.backup(destination)
+                    finally:
+                        destination.close()
+                    rollback_tmp.replace(rollback)
+                except Exception:
+                    rollback_tmp.unlink(missing_ok=True)
+                    raise
                 finally:
-                    destination.close()
                     source.close()
                 if current_archive_id and not backup_archive_id:
                     staged = sqlite3.connect(staging)

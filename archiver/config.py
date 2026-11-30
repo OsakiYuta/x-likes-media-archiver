@@ -17,6 +17,7 @@ from typing import Any
 from archiver.errors import ArchiveInUseError
 
 APP_NAME = "XLikeArchiver"
+APP_TITLE = "X 点赞媒体归档器"
 APP_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / APP_NAME
 PROFILE_DIR = APP_DIR / "browser-profile"
 SETTINGS_PATH = APP_DIR / "settings.json"
@@ -79,6 +80,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "risk_pause_reason": "",
     "risk_paused_at": "",
     "last_user_agent": "",
+    "autostart_enabled": False,
 }
 
 
@@ -95,8 +97,6 @@ def load_settings() -> dict[str, Any]:
         raw = json.loads(SETTINGS_PATH.read_text(encoding="utf-8-sig"))
         if isinstance(raw, dict):
             merged.update(raw)
-            if merged.get("host") == "127.0.0.1":
-                merged["host"] = DEFAULT_HOST
     except (OSError, json.JSONDecodeError):
         pass
     return merged
@@ -219,15 +219,18 @@ def tail_log_lines(limit: int = 200) -> list[str]:
 
 
 def app_icon_file() -> Path:
-    """Locate the packaged icon derived from the supplied product image."""
-    candidates = [Path(__file__).resolve().parent / "assets" / "app_icon.ico"]
+    """Locate the .ico used by the executable, tray icon, and browser favicon."""
+    candidates = [
+        Path(__file__).resolve().parents[1] / "icon.ico",
+        Path(sys.executable).resolve().parent / "icon.ico",
+    ]
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
-        candidates.append(Path(meipass) / "archiver" / "assets" / "app_icon.ico")
+        candidates.insert(0, Path(meipass) / "icon.ico")
     for path in candidates:
         if path.is_file():
             return path
-    raise FileNotFoundError("找不到应用图标资源，请重新运行 generate_icon.py。")
+    raise FileNotFoundError("找不到 icon.ico，请运行 generate_icon.py 重新生成。")
 
 
 def program_command(arguments: list[str], entry_script: Path | None = None) -> list[str]:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 import re
+import shutil
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -38,6 +39,31 @@ def cleanup_stale_profile_locks(profile_dir: Path) -> None:
         lock_file = profile_dir / name
         try:
             lock_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def purge_service_worker_cache(profile_dir: Path) -> None:
+    """Delete only the Service Worker registrations of a persistent profile.
+
+    A stale registration makes the site intercept the timeline navigation and
+    answer it with a download, which aborts the whole run. Cookies, logins and
+    the JS cache all live elsewhere, so this is lossless and leaves the
+    timeline able to render normally afterwards.
+    """
+    default_dir = profile_dir / "Default"
+    targets = [
+        # Service Worker registrations are the usual cause of a navigation being
+        # answered with a download, so that name must be dropped wholesale.
+        default_dir / "Service Worker",
+        profile_dir / "BrowserMetrics",
+    ]
+    for target in targets:
+        try:
+            if target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
+            elif target.is_file():
+                target.unlink(missing_ok=True)
         except OSError:
             pass
 
@@ -173,6 +199,43 @@ def extract_user_agent(page: Any) -> str:
         return str(ua or "").strip().replace("HeadlessChrome/", "Chrome/")
     except Exception:
         return ""
+
+
+def detect_login_state(page: Any) -> str:
+    """Classify the loaded X page as 'logged-in', 'logged-out', or 'unknown'.
+
+    A signed-in X page renders the primary navigation column and the account
+    menu trigger. When the session is dead the shell still loads, but those
+    markers never appear and no timeline request is issued at all — which looks
+    identical to an empty Likes list unless the DOM is inspected.
+    """
+    script = """
+    () => {
+      const nav = document.querySelector('[data-testid="AppTabBar_Home_Link"]');
+      const account = document.querySelector('[data-testid="SideNav_AccountSwitcher_Button"]');
+      const login = document.querySelector('[data-testid="loginButton"], a[href="/login"]');
+      const primaryColumn = document.querySelector('[data-testid="primaryColumn"]');
+      return {
+        nav: Boolean(nav),
+        account: Boolean(account),
+        login: Boolean(login),
+        column: Boolean(primaryColumn),
+      };
+    }
+    """
+    try:
+        probe = page.evaluate(script)
+    except Exception:
+        return "unknown"
+    if not isinstance(probe, dict):
+        return "unknown"
+    if probe.get("login") and not probe.get("account"):
+        return "logged-out"
+    if probe.get("nav") and probe.get("account"):
+        return "logged-in"
+    if probe.get("column"):
+        return "shell-only"
+    return "unknown"
 
 
 def human_scroll_step(page: Any, wait_fn: Callable[[int], bool]) -> bool:
