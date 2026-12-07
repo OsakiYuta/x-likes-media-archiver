@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from archiver import __version__
 from archiver.config import (
     APP_DIR,
     DEFAULT_EARLY_STOP_CONSECUTIVE,
@@ -28,12 +29,14 @@ from archiver.config import (
     append_log_file,
     load_settings,
     program_command,
+    resolve_user_profile_env,
     tail_log_lines,
     update_settings,
 )
 from archiver.notifier import send_webhook_notification
 from archiver.startup import read_autostart_state, set_autostart
 from archiver.storage import ensure_database_upgraded, read_archive_insights
+from archiver.updater import UpdateChecker
 
 SCHEDULER_TICK_SECONDS = 15
 SUBPROCESS_GRACE_SECONDS = 15
@@ -114,6 +117,8 @@ class ArchiverService:
         self._scheduler_thread: threading.Thread | None = None
         self.next_auto_run: datetime | None = None
         self._last_task_summary: dict[str, Any] | None = None
+        self._update_checker = UpdateChecker(current_version=__version__)
+        self._update_thread: threading.Thread | None = None
 
         if self._settings.get("output_dir"):
             ensure_database_upgraded(Path(str(self._settings["output_dir"])))
@@ -127,6 +132,7 @@ class ArchiverService:
             self._schedule_next_unlocked()
 
         if start_scheduler:
+            self._maybe_trigger_background_update_check()
             self._scheduler_thread = threading.Thread(
                 target=self._scheduler_loop,
                 name="x-likes-service-scheduler",
@@ -350,6 +356,8 @@ class ArchiverService:
             else {"available": False}
         )
         return {
+            "version": __version__,
+            "update": self._update_checker.snapshot(),
             "busy": active is not None,
             "active_task": active,
             "has_session": self.has_browser_session(),
@@ -363,6 +371,37 @@ class ArchiverService:
             "insights": insights,
             "logs": logs,
         }
+
+    def get_update_status(self) -> dict[str, Any]:
+        return self._update_checker.snapshot()
+
+    def check_for_updates(self, *, force: bool = False) -> dict[str, Any]:
+        with self._lock:
+            proxy_url = str(self._settings.get("proxy_url") or "")
+        result = self._update_checker.check(proxy_url=proxy_url, force=force)
+        self._broadcast("status", self.status_snapshot())
+        return result
+
+    def _maybe_trigger_background_update_check(self) -> None:
+        if self._stop_event.is_set() or not self._update_checker.is_stale():
+            return
+        with self._lock:
+            if self._update_thread is not None and self._update_thread.is_alive():
+                return
+
+            def _run() -> None:
+                try:
+                    self.check_for_updates(force=False)
+                except Exception:
+                    pass
+
+            thread = threading.Thread(
+                target=_run,
+                name="x-likes-update-check",
+                daemon=True,
+            )
+            self._update_thread = thread
+            thread.start()
 
     def _schedule_next_unlocked(self) -> None:
         self.next_auto_run = compute_next_run_time(
@@ -378,6 +417,7 @@ class ArchiverService:
         while not self._stop_event.wait(SCHEDULER_TICK_SECONDS):
             try:
                 self._scheduler_tick()
+                self._maybe_trigger_background_update_check()
             except Exception as exc:
                 append_log_file(f"调度线程异常: {exc}")
 
@@ -517,7 +557,7 @@ class ArchiverService:
 
     def _spawn_worker_process(self, action: str) -> subprocess.Popen[str]:
         cmd = program_command(["--worker", action])
-        env = dict(os.environ)
+        env = resolve_user_profile_env()
         env["PYTHONUTF8"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
         return subprocess.Popen(

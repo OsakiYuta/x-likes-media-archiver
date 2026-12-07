@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import os
 import tempfile
 import threading
 import unittest
@@ -12,8 +13,18 @@ from urllib.request import Request, urlopen
 import requests
 from PIL import Image
 
+from archiver import __version__
 from archiver.browser import build_clean_user_agent, parse_cookie_header
-from archiver.config import DEFAULT_HOST, hash_password, verify_password
+from archiver.config import (
+    DEFAULT_HOST,
+    _is_fallback_profile_path,
+    _windows_token_profile_dir,
+    hash_password,
+    resolve_local_app_data,
+    resolve_user_profile_env,
+    verify_password,
+)
+from archiver.updater import UpdateChecker, is_newer_version
 from archiver.downloader import download_media, retry_media_rows
 from archiver.engine import trailing_archived_streak
 from archiver.errors import LoginRequiredError, risk_error_from_graphql_errors
@@ -642,6 +653,222 @@ class AuthorGalleryFeatureTests(unittest.TestCase):
             self.assertEqual(len({str(path) for path in results}), 1)
             self.assertEqual(len(list(cache.glob("*.jpg"))), 1)
             self.assertEqual(list(cache.glob("*.tmp")), [])
+
+
+class WindowsProfileResolutionTests(unittest.TestCase):
+    def test_is_fallback_profile_path(self):
+        self.assertTrue(_is_fallback_profile_path(""))
+        self.assertTrue(_is_fallback_profile_path(r"C:\Users\Default\AppData\Local"))
+        self.assertTrue(_is_fallback_profile_path(r"C:\Users\Default"))
+        self.assertTrue(
+            _is_fallback_profile_path(r"C:\Windows\System32\config\systemprofile\AppData\Local")
+        )
+        self.assertFalse(_is_fallback_profile_path(r"C:\Users\Administrator\AppData\Local"))
+        self.assertFalse(_is_fallback_profile_path(r"C:\Users\default_user\AppData\Local"))
+        self.assertFalse(_is_fallback_profile_path(r"D:\tmp\default\app"))
+
+    def test_resolve_local_app_data_recovers_from_default_profile(self):
+        with (
+            patch("archiver.config.os.name", "nt"),
+            patch(
+                "archiver.config._windows_token_profile_dir",
+                return_value=Path(r"C:\Users\Administrator"),
+            ) as mock_token_dir,
+        ):
+            resolved = resolve_local_app_data({"LOCALAPPDATA": r"C:\Users\Default\AppData\Local"})
+            self.assertEqual(resolved, Path(r"C:\Users\Administrator\AppData\Local"))
+            mock_token_dir.assert_called_once()
+
+    def test_resolve_local_app_data_preserves_normal_profile(self):
+        with patch("archiver.config._windows_token_profile_dir") as mock_token_dir:
+            resolved = resolve_local_app_data({"LOCALAPPDATA": r"C:\Users\Alice\AppData\Local"})
+            self.assertEqual(resolved, Path(r"C:\Users\Alice\AppData\Local"))
+            mock_token_dir.assert_not_called()
+
+    def test_resolve_user_profile_env_repairs_fallback_env(self):
+        with (
+            patch("archiver.config.os.name", "nt"),
+            patch(
+                "archiver.config._windows_token_profile_dir",
+                return_value=Path(r"C:\Users\Administrator"),
+            ) as mock_token_dir,
+        ):
+            env = resolve_user_profile_env(
+                {
+                    "LOCALAPPDATA": r"C:\Users\Default\AppData\Local",
+                    "USERPROFILE": r"C:\Users\Default",
+                    "PATH": "C:\\Windows\\System32",
+                }
+            )
+            self.assertEqual(env["USERPROFILE"], r"C:\Users\Administrator")
+            self.assertEqual(env["LOCALAPPDATA"], r"C:\Users\Administrator\AppData\Local")
+            self.assertEqual(env["APPDATA"], r"C:\Users\Administrator\AppData\Roaming")
+            self.assertEqual(env["PATH"], "C:\\Windows\\System32")
+            mock_token_dir.assert_called_once()
+
+    def test_resolve_user_profile_env_preserves_normal_env(self):
+        with patch("archiver.config._windows_token_profile_dir") as mock_token_dir:
+            env = resolve_user_profile_env(
+                {
+                    "LOCALAPPDATA": r"C:\Users\Alice\AppData\Local",
+                    "USERPROFILE": r"C:\Users\Alice",
+                }
+            )
+            self.assertEqual(env["USERPROFILE"], r"C:\Users\Alice")
+            self.assertEqual(env["LOCALAPPDATA"], r"C:\Users\Alice\AppData\Local")
+            mock_token_dir.assert_not_called()
+
+    def test_windows_token_profile_dir_returns_real_profile_on_windows(self):
+        if os.name != "nt":
+            self.skipTest("Windows only")
+        profile_dir = _windows_token_profile_dir()
+        self.assertIsNotNone(profile_dir)
+        self.assertFalse(_is_fallback_profile_path(str(profile_dir)))
+
+
+class UpdateCheckerTests(unittest.TestCase):
+    def test_version_comparison(self):
+        self.assertTrue(is_newer_version("1.2.1", "1.2.0"))
+        self.assertTrue(is_newer_version("v1.10.0", "v1.2.0"))
+        self.assertTrue(is_newer_version("1.2.0", "1.2.0-rc.1"))
+        self.assertFalse(is_newer_version("1.2.0", "v1.2"))
+        self.assertFalse(is_newer_version("v1.1.1", "1.2.0"))
+        self.assertFalse(is_newer_version("invalid", "1.2.0"))
+        self.assertFalse(is_newer_version("1.2.0", ""))
+
+    def test_update_checker_detects_new_release_and_caches(self):
+        mock_resp = Mock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "tag_name": "v1.3.0",
+            "name": "v1.3.0 更新",
+            "body": "- 新增功能 A\n- 修复问题 B",
+            "html_url": "https://github.com/OsakiYuta/x-likes-media-archiver/releases/tag/v1.3.0",
+            "published_at": "2026-12-08T00:00:00Z",
+            "draft": False,
+            "prerelease": False,
+        }
+        checker = UpdateChecker(current_version="1.2.0", ttl_seconds=3600)
+        with patch("archiver.updater.requests.get", return_value=mock_resp) as mock_get:
+            first = checker.check(proxy_url="http://127.0.0.1:7890")
+            self.assertEqual(first["status"], "update_available")
+            self.assertTrue(first["has_update"])
+            self.assertEqual(first["latest_version"], "1.3.0")
+            self.assertIn("新增功能 A", first["release_notes"])
+            self.assertEqual(
+                first["release_url"],
+                "https://github.com/OsakiYuta/x-likes-media-archiver/releases/tag/v1.3.0",
+            )
+            self.assertEqual(mock_get.call_count, 1)
+            self.assertEqual(
+                mock_get.call_args.kwargs["proxies"],
+                {"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"},
+            )
+
+            cached = checker.check(force=False)
+            self.assertEqual(cached["latest_version"], "1.3.0")
+            self.assertEqual(mock_get.call_count, 1)
+
+            forced = checker.check(force=True)
+            self.assertEqual(forced["latest_version"], "1.3.0")
+            self.assertEqual(mock_get.call_count, 2)
+
+    def test_update_checker_handles_up_to_date_errors_and_unsafe_url(self):
+        checker = UpdateChecker(current_version="1.2.0", ttl_seconds=3600)
+
+        same_resp = Mock()
+        same_resp.status_code = 200
+        same_resp.json.return_value = {
+            "tag_name": "v1.2.0",
+            "html_url": "javascript:alert(1)",
+        }
+        with patch("archiver.updater.requests.get", return_value=same_resp):
+            res = checker.check(force=True)
+            self.assertEqual(res["status"], "up_to_date")
+            self.assertFalse(res["has_update"])
+            self.assertEqual(res["release_url"], checker.releases_url)
+
+        evil_resp = Mock()
+        evil_resp.status_code = 200
+        evil_resp.json.return_value = {
+            "tag_name": "v1.9.0",
+            "html_url": "http://evil.com/phishing",
+        }
+        with patch("archiver.updater.requests.get", return_value=evil_resp):
+            res = checker.check(force=True)
+            self.assertTrue(res["has_update"])
+            self.assertEqual(res["release_url"], checker.releases_url)
+
+        rate_resp = Mock()
+        rate_resp.status_code = 403
+        with patch("archiver.updater.requests.get", return_value=rate_resp):
+            res = checker.check(force=True)
+            self.assertEqual(res["status"], "error")
+            self.assertFalse(res["has_update"])
+            self.assertIn("受限", res["error"])
+
+        with patch("archiver.updater.requests.get", side_effect=requests.Timeout("timed out")):
+            res = checker.check(force=True)
+            self.assertEqual(res["status"], "error")
+            self.assertFalse(res["has_update"])
+            self.assertIn("无法连接 GitHub", res["error"])
+
+    def test_http_api_update_endpoints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_path = root / "settings.json"
+            settings_path.write_text("{}", encoding="utf-8")
+            with (
+                patch("archiver.config.APP_DIR", root),
+                patch("archiver.config.SETTINGS_PATH", settings_path),
+                patch("archiver.scheduler.APP_DIR", root),
+                patch("archiver.scheduler.read_autostart_state", return_value={"registered": False}),
+            ):
+                svc = ArchiverService(start_scheduler=False)
+                server = ArchiverHTTPServer(("127.0.0.1", 0), svc)
+                port = server.server_address[1]
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    base = f"http://127.0.0.1:{port}"
+                    with urlopen(f"{base}/api/status", timeout=5) as resp:
+                        st = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(st["version"], __version__)
+                    self.assertEqual(st["update"]["status"], "unchecked")
+
+                    with urlopen(f"{base}/api/update", timeout=5) as resp:
+                        upd = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(upd["status"], "unchecked")
+
+                    mock_resp = Mock()
+                    mock_resp.status_code = 200
+                    mock_resp.json.return_value = {
+                        "tag_name": "v9.9.0",
+                        "name": "v9.9.0",
+                        "body": "new release",
+                        "html_url": "https://github.com/OsakiYuta/x-likes-media-archiver/releases/tag/v9.9.0",
+                    }
+                    with patch("archiver.updater.requests.get", return_value=mock_resp):
+                        req = Request(
+                            f"{base}/api/actions/check-update",
+                            data=b"{}",
+                            headers={"Content-Type": "application/json"},
+                            method="POST",
+                        )
+                        with urlopen(req, timeout=5) as resp:
+                            self.assertEqual(resp.status, 200)
+                            checked = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(checked["has_update"])
+                    self.assertEqual(checked["latest_version"], "9.9.0")
+
+                    with urlopen(f"{base}/api/status", timeout=5) as resp:
+                        st_after = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(st_after["update"]["has_update"])
+                    self.assertEqual(st_after["update"]["latest_version"], "9.9.0")
+                finally:
+                    svc.stop()
+                    server.shutdown()
+                    server.server_close()
 
 
 if __name__ == "__main__":

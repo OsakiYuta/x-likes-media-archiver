@@ -152,6 +152,38 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 .pill-warn { color: var(--warn); border-color: rgba(245, 185, 82, 0.35); background: rgba(245, 185, 82, 0.08); }
 .pill-danger { color: var(--danger); border-color: rgba(248, 113, 113, 0.4); background: rgba(248, 113, 113, 0.12); }
 .pill-muted { color: var(--muted); }
+.pill-update {
+  color: #9bb0ff;
+  border-color: rgba(92, 114, 232, 0.5);
+  background: rgba(92, 114, 232, 0.16);
+  cursor: pointer;
+}
+.pill-update:hover {
+  background: rgba(92, 114, 232, 0.28);
+  border-color: rgba(92, 114, 232, 0.75);
+}
+
+.update-summary { margin-top: 6px; line-height: 1.5; }
+.update-notes {
+  margin: 8px 0 0;
+  padding: 10px 12px;
+  background: #101218;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow-y: auto;
+  color: var(--text);
+}
+.update-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
 
 .status-strip {
   background: #111319;

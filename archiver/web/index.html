@@ -27,7 +27,7 @@
         <img src="/favicon.ico?v=20261129" alt="logo" class="brand-icon" />
         <div>
           <div class="brand-title">X 点赞媒体归档器</div>
-          <div class="brand-sub">后台常驻服务 · 媒体画廊</div>
+          <div class="brand-sub">后台常驻服务 · 媒体画廊 <span id="brand-version"></span></div>
         </div>
       </div>
 
@@ -41,6 +41,7 @@
       <div class="topbar-right">
         <span id="header-session-badge" class="pill pill-muted">检测中…</span>
         <span id="header-auto-badge" class="pill pill-muted">手动模式</span>
+        <button id="header-update-badge" class="pill pill-update hidden" type="button" title="查看可用更新"></button>
         <button id="logout-btn" class="btn btn-ghost btn-sm hidden">退出登录</button>
       </div>
     </div>
@@ -387,6 +388,22 @@
             </div>
             <p class="muted small">逐个核对磁盘媒体文件与数据库记录的哈希值，不访问 X。</p>
             <div id="verify-summary" class="verify-summary muted">尚未校验过本地归档。</div>
+          </div>
+
+          <div class="panel" id="update-panel">
+            <div class="panel-head">
+              <h3>软件版本与更新</h3>
+              <button id="btn-check-update" class="btn btn-secondary btn-sm">检查更新</button>
+            </div>
+            <div id="update-summary" class="update-summary muted small">正在读取版本信息…</div>
+            <div id="update-notes-wrap" class="hidden">
+              <div id="update-release-meta" class="small muted"></div>
+              <pre id="update-notes" class="update-notes"></pre>
+            </div>
+            <div class="update-actions">
+              <a id="update-download-link" class="btn btn-primary btn-sm hidden" href="#" target="_blank" rel="noopener noreferrer">前往 GitHub 下载</a>
+              <a id="update-releases-link" class="btn btn-ghost btn-sm" href="https://github.com/OsakiYuta/x-likes-media-archiver/releases" target="_blank" rel="noopener noreferrer">查看全部版本</a>
+            </div>
           </div>
         </div>
       </div>

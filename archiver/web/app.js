@@ -281,6 +281,69 @@
 
     if (state.view === "runs") renderRunsFromInsights(status.insights);
     if (state.view === "maintenance" && !busy) loadMaintenance();
+    renderUpdateInfo(status.update, status.version);
+  }
+
+  function renderUpdateInfo(update, version) {
+    const currentVersion = (update && update.current_version) || version || "";
+    const brandVer = $("brand-version");
+    if (brandVer) {
+      brandVer.textContent = currentVersion ? `· v${currentVersion}` : "";
+    }
+
+    const badge = $("header-update-badge");
+    if (badge) {
+      if (update && update.has_update && update.latest_version) {
+        badge.textContent = `发现新版本 v${update.latest_version}`;
+        badge.classList.remove("hidden");
+      } else {
+        badge.classList.add("hidden");
+      }
+    }
+
+    const summaryEl = $("update-summary");
+    const notesWrap = $("update-notes-wrap");
+    const metaEl = $("update-release-meta");
+    const notesEl = $("update-notes");
+    const dlLink = $("update-download-link");
+    const releasesLink = $("update-releases-link");
+    if (!summaryEl) return;
+
+    if (releasesLink && update && update.releases_url) {
+      releasesLink.href = update.releases_url;
+    }
+
+    const verLabel = currentVersion ? `v${currentVersion}` : "未知版本";
+    const status = update ? update.status : "unchecked";
+
+    if (status === "update_available") {
+      summaryEl.textContent = `当前 ${verLabel} → 发现新版本 v${update.latest_version}（${update.published_at ? fmtTime(update.published_at) : "GitHub Release"}）`;
+      summaryEl.classList.remove("muted");
+      if (dlLink) {
+        dlLink.href = update.release_url || update.releases_url || "#";
+        dlLink.classList.remove("hidden");
+      }
+      const notes = (update.release_notes || "").trim();
+      if (notes && notesWrap && notesEl && metaEl) {
+        metaEl.textContent = update.release_name || update.tag_name || "";
+        notesEl.textContent = notes;
+        notesWrap.classList.remove("hidden");
+      } else if (notesWrap) {
+        notesWrap.classList.add("hidden");
+      }
+    } else {
+      summaryEl.classList.add("muted");
+      if (dlLink) dlLink.classList.add("hidden");
+      if (notesWrap) notesWrap.classList.add("hidden");
+      if (status === "up_to_date") {
+        const checkedNote = update.checked_at ? `（上次检查 ${fmtTime(update.checked_at)}）` : "";
+        summaryEl.textContent = `当前 ${verLabel} 已是最新版本${checkedNote}`;
+      } else if (status === "error") {
+        summaryEl.textContent = `当前 ${verLabel} · ${update.error || "检查更新失败"}`;
+      } else {
+        summaryEl.textContent = `当前 ${verLabel} · 尚未检查更新`;
+      }
+    }
   }
 
   // ---- Settings ----
@@ -1323,6 +1386,37 @@
       toast("已启动离线 SHA-256 校验");
     } catch (err) {
       toast(err.message, true);
+    }
+  });
+
+  $("header-update-badge").addEventListener("click", () => {
+    if (state.currentAuthorId) backToAuthorList();
+    switchView("maintenance");
+    pushRoute();
+    const panel = $("update-panel");
+    if (panel) panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  });
+
+  $("btn-check-update").addEventListener("click", async () => {
+    const btn = $("btn-check-update");
+    btn.disabled = true;
+    const prevText = btn.textContent;
+    btn.textContent = "检查中…";
+    try {
+      const data = await api("/api/actions/check-update", { method: "POST", body: "{}" });
+      renderUpdateInfo(data, data.current_version);
+      if (data.status === "update_available") {
+        toast(`发现新版本 v${data.latest_version}`);
+      } else if (data.status === "error") {
+        toast(data.error || "检查更新失败", true);
+      } else {
+        toast(`当前 v${data.current_version} 已是最新版本`);
+      }
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = prevText;
     }
   });
 

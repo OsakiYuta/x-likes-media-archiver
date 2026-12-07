@@ -355,6 +355,9 @@ class ArchiverRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/settings":
             return self._send_json(200, self.server.service.get_settings())
 
+        if path == "/api/update":
+            return self._send_json(200, self.server.service.get_update_status())
+
         if path == "/api/events":
             return self._handle_sse()
 
@@ -580,6 +583,9 @@ class ArchiverRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/api/actions/clear-risk-pause":
                 return self._send_json(200, self.server.service.clear_risk_pause())
+
+            if path == "/api/actions/check-update":
+                return self._send_json(200, self.server.service.check_for_updates(force=True))
 
             if path == "/api/webhook/test":
                 settings = self.server.service.get_settings()

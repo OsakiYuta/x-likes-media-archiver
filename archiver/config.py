@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.wintypes as wt
 import hashlib
 import hmac
 import json
@@ -10,15 +12,135 @@ import os
 import secrets
 import sys
 import threading
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+try:
+    import winreg
+except ImportError:  # pragma: no cover
+    winreg = None  # type: ignore[assignment]
 
 from archiver.errors import ArchiveInUseError
 
 APP_NAME = "XLikeArchiver"
 APP_TITLE = "X 点赞媒体归档器"
-APP_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / APP_NAME
+
+
+def _is_fallback_profile_path(path_text: str) -> bool:
+    """Return True when a profile path points at Windows' Default or systemprofile."""
+    cleaned = (path_text or "").strip()
+    if not cleaned:
+        return True
+    parts = [part.lower() for part in Path(cleaned).parts]
+    if "systemprofile" in parts:
+        return True
+    for index in range(len(parts) - 1):
+        if parts[index] == "users" and parts[index + 1] == "default":
+            return True
+    return False
+
+
+def _windows_token_profile_dir() -> Path | None:
+    """Resolve the real user's profile directory from the current process token SID."""
+    if os.name != "nt" or winreg is None:
+        return None
+    try:
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        token_query = 0x0008
+        token_user = 1
+
+        class _SidAndAttributes(ctypes.Structure):
+            _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", wt.DWORD)]
+
+        class _TokenUser(ctypes.Structure):
+            _fields_ = [("User", _SidAndAttributes)]
+
+        advapi32.OpenProcessToken.argtypes = [wt.HANDLE, wt.DWORD, ctypes.POINTER(wt.HANDLE)]
+        advapi32.OpenProcessToken.restype = wt.BOOL
+        advapi32.GetTokenInformation.argtypes = [
+            wt.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wt.DWORD,
+            ctypes.POINTER(wt.DWORD),
+        ]
+        advapi32.GetTokenInformation.restype = wt.BOOL
+        advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wt.LPWSTR)]
+        advapi32.ConvertSidToStringSidW.restype = wt.BOOL
+        kernel32.GetCurrentProcess.restype = wt.HANDLE
+        kernel32.CloseHandle.argtypes = [wt.HANDLE]
+        kernel32.CloseHandle.restype = wt.BOOL
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+
+        token = wt.HANDLE()
+        if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), token_query, ctypes.byref(token)):
+            return None
+        try:
+            size = wt.DWORD(0)
+            advapi32.GetTokenInformation(token, token_user, None, 0, ctypes.byref(size))
+            if size.value <= 0:
+                return None
+            buf = ctypes.create_string_buffer(size.value)
+            if not advapi32.GetTokenInformation(token, token_user, buf, size.value, ctypes.byref(size)):
+                return None
+            tu = ctypes.cast(buf, ctypes.POINTER(_TokenUser)).contents
+            sid_ptr = wt.LPWSTR()
+            if not advapi32.ConvertSidToStringSidW(tu.User.Sid, ctypes.byref(sid_ptr)):
+                return None
+            try:
+                sid = sid_ptr.value
+            finally:
+                kernel32.LocalFree(sid_ptr)
+        finally:
+            kernel32.CloseHandle(token)
+
+        if not sid:
+            return None
+        reg_path = rf"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{sid}"
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, reg_path) as key:
+            val, _ = winreg.QueryValueEx(key, "ProfileImagePath")
+        expanded = os.path.expandvars(str(val or "")).strip()
+        if expanded and not _is_fallback_profile_path(expanded):
+            return Path(expanded)
+    except Exception:
+        return None
+    return None
+
+
+def resolve_local_app_data(env: Mapping[str, str] | None = None) -> Path:
+    """Resolve LocalAppData, avoiding Default/systemprofile during S4U cold boots."""
+    source = os.environ if env is None else env
+    raw_local = (source.get("LOCALAPPDATA") or "").strip()
+    if raw_local and not _is_fallback_profile_path(raw_local):
+        return Path(raw_local)
+    if os.name == "nt":
+        profile_dir = _windows_token_profile_dir()
+        if profile_dir is not None:
+            return profile_dir / "AppData" / "Local"
+    return Path(raw_local) if raw_local else Path.home() / "AppData" / "Local"
+
+
+def resolve_user_profile_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return an env dict with repaired USERPROFILE/LOCALAPPDATA/APPDATA if fallback."""
+    resolved = dict(os.environ if env is None else env)
+    if os.name == "nt" and (
+        _is_fallback_profile_path(resolved.get("LOCALAPPDATA", ""))
+        or _is_fallback_profile_path(resolved.get("USERPROFILE", ""))
+    ):
+        profile_dir = _windows_token_profile_dir()
+        if profile_dir is not None:
+            resolved["USERPROFILE"] = str(profile_dir)
+            resolved["LOCALAPPDATA"] = str(profile_dir / "AppData" / "Local")
+            resolved["APPDATA"] = str(profile_dir / "AppData" / "Roaming")
+    return resolved
+
+
+APP_DIR = resolve_local_app_data() / APP_NAME
 PROFILE_DIR = APP_DIR / "browser-profile"
 SETTINGS_PATH = APP_DIR / "settings.json"
 SERVICE_LOCK_PATH = APP_DIR / "service.lock"
@@ -57,6 +179,13 @@ DEFAULT_JITTER_RATIO = 0.25
 LOG_FILE_NAME = "app.log"
 LOG_FILE_MAX_BYTES = 5 * 1024 * 1024
 _LOG_FILE_LOCK = threading.Lock()
+
+GITHUB_REPO = "OsakiYuta/x-likes-media-archiver"
+GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
+GITHUB_LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+UPDATE_CHECK_TTL_SECONDS = 12 * 3600
+UPDATE_CHECK_ERROR_TTL_SECONDS = 15 * 60
+UPDATE_CHECK_TIMEOUT_SECONDS = 10
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "output_dir": "",
