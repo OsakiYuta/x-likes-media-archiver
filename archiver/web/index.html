@@ -67,6 +67,18 @@
         </div>
       </div>
     </div>
+
+    <div id="login-banner" class="risk-banner login-banner hidden">
+      <div class="risk-banner-inner">
+        <div class="risk-banner-text">
+          <strong id="login-banner-title">Firefox 登录态失效 · 等待重新登录</strong>
+          <span id="login-banner-reason"></span>
+        </div>
+        <div class="risk-banner-actions">
+          <button id="login-verify-btn" class="btn btn-primary btn-sm">立即重新读取</button>
+        </div>
+      </div>
+    </div>
   </header>
 
   <main class="container">
@@ -120,10 +132,39 @@
                   <span>X 用户名（不带 @）</span>
                   <input id="set-username" type="text" placeholder="例如 your_handle" />
                 </label>
-                <div class="field-btn-group">
-                  <button type="button" id="btn-open-cookie-modal" class="btn btn-blue">导入 Cookie</button>
-                  <button type="button" id="btn-clear-session" class="btn btn-ghost">清除会话</button>
+              </div>
+              <div class="field">
+                <span>登录方式（二选一，随时切换）</span>
+                <div class="login-source-group">
+                  <div class="login-source-option">
+                    <label class="login-source-choice">
+                      <span class="login-source-head">
+                        <input type="radio" name="cookie-source" id="source-manual" value="manual" />
+                        <span class="login-source-title">手动粘贴 Cookie</span>
+                      </span>
+                      <span class="login-source-desc">从 Chrome / Edge / Firefox 的 DevTools 复制，导入后长期复用</span>
+                    </label>
+                    <button type="button" id="btn-open-cookie-modal" class="btn btn-ghost btn-sm">导入 Cookie</button>
+                  </div>
+                  <div class="login-source-option">
+                    <label class="login-source-choice">
+                      <span class="login-source-head">
+                        <input type="radio" name="cookie-source" id="source-firefox" value="firefox" />
+                        <span class="login-source-title">从 Firefox profile 自动读取</span>
+                      </span>
+                      <span class="login-source-desc">每次同步前读取 cookies.sqlite 副本，原库不修改</span>
+                    </label>
+                    <button type="button" id="btn-verify-firefox" class="btn btn-ghost btn-sm">读取并校验</button>
+                  </div>
                 </div>
+              </div>
+              <label class="field hidden" id="firefox-path-field">
+                <span>Firefox profile 绝对路径（只读取 cookies.sqlite 的副本，不修改原库）</span>
+                <input id="set-firefox-path" type="text" placeholder="C:\Users\<用户>\AppData\Roaming\Mozilla\Firefox\Profiles\<xxxx>.default-release" />
+              </label>
+              <div id="login-source-hint" class="muted small"></div>
+              <div class="field-btn-group">
+                <button type="button" id="btn-clear-session" class="btn btn-ghost btn-sm">清除本机会话</button>
               </div>
               <div class="field-row">
                 <label class="field flex-1">
@@ -258,7 +299,6 @@
               <option value="oldest">按最早归档</option>
               <option value="random">随机漫步</option>
             </select>
-            <button id="btn-random-shuffle" class="btn btn-secondary btn-sm" title="随机探索长尾作者">随机换一批</button>
             <span id="author-total-pill" class="pill pill-muted">0 位作者</span>
             <button id="btn-refresh-authors" class="btn btn-ghost btn-sm">刷新</button>
           </div>
@@ -286,6 +326,16 @@
           <button id="btn-authors-more" class="btn btn-ghost btn-sm hidden">继续加载下一批</button>
           <div id="authors-stream-status" class="small muted"></div>
         </div>
+        <button id="btn-random-shuffle" type="button" class="btn fab-shuffle" title="随机探索长尾作者" aria-label="随机换一批">
+          <svg class="fab-shuffle-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="16 3 21 3 21 8"></polyline>
+            <line x1="4" y1="20" x2="21" y2="3"></line>
+            <polyline points="21 16 21 21 16 21"></polyline>
+            <line x1="15" y1="15" x2="21" y2="21"></line>
+            <line x1="4" y1="4" x2="9" y2="9"></line>
+          </svg>
+          <span>随机换一批</span>
+        </button>
       </div>
 
       <div id="author-detail-view" class="hidden">
@@ -418,11 +468,12 @@
         <button class="icon-btn" data-close-modal="cookie-modal">✕</button>
       </div>
       <ol class="steps-list">
-        <li>在常用浏览器（Chrome / Edge）打开 <code>x.com</code> 并确认已登录目标账号。</li>
+        <li>在常用浏览器（Chrome / Edge / Firefox）打开 <code>x.com</code> 并确认已登录目标账号。</li>
         <li>按 <kbd>F12</kbd> 打开开发者工具 → 切换到「网络 / Network」页签并刷新页面。</li>
         <li>点击任意一个 <code>x.com</code> 请求，在请求标头（Request Headers）里找到 <code>Cookie:</code>。</li>
         <li>复制整段 Cookie 值（包含 <code>auth_token=</code> 与 <code>ct0=</code>）粘贴到下方：</li>
       </ol>
+      <p class="muted small">登录来源为 Firefox 时无需手动导入：程序会在每次同步前自动读取 profile 中的登录态。</p>
       <textarea id="cookie-textarea" rows="6" placeholder="auth_token=...; ct0=...; ..."></textarea>
       <div class="modal-actions">
         <button type="button" class="btn btn-ghost" data-close-modal="cookie-modal">取消</button>

@@ -9,6 +9,7 @@ import mimetypes
 import queue
 import re
 import secrets
+import sqlite3
 import sys
 import threading
 import time
@@ -21,7 +22,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from PIL import Image, ImageOps
 
-from archiver.config import THUMB_CACHE_DIR, verify_password
+from archiver.config import THUMB_CACHE_DIR, append_log_file, verify_password
 from archiver.notifier import send_webhook_notification
 from archiver.scheduler import ArchiverService
 from archiver.storage import (
@@ -48,6 +49,16 @@ _AUTHORS_CACHE_TTL_SECONDS = 8.0
 _AUTHORS_CACHE_MAX_ENTRIES = 64
 _authors_cache: dict[str, tuple[float, str, bytes]] = {}
 _authors_cache_lock = threading.Lock()
+
+
+def _normalize_authority(netloc: str, scheme: str = "") -> str:
+    value = (netloc or "").strip().lower()
+    lowered_scheme = (scheme or "").strip().lower()
+    if lowered_scheme == "http" and value.endswith(":80"):
+        return value[:-3]
+    if lowered_scheme == "https" and value.endswith(":443"):
+        return value[:-4]
+    return value
 
 
 def _database_version(database_path: Path) -> str:
@@ -326,9 +337,55 @@ class ArchiverRequestHandler(BaseHTTPRequestHandler):
             return None
         return candidate
 
+    def _open_archive_for_write(self, output_dir: Path) -> ArchiveDatabase:
+        """Open the archive for a single author-level write.
+
+        Skips schema setup so a star or alias click does not re-scan every post
+        or fight a running sync for the write lock.
+        """
+        if not (output_dir / "x_likes_archive.db").is_file():
+            raise FileNotFoundError("尚未建立归档数据库。")
+        return ArchiveDatabase.open_existing(output_dir)
+
+    def _reject_foreign_request(self, *, allow_foreign_referer: bool = False) -> bool:
+        """Return True when the request came from another site.
+
+        Any page on the internet can make the browser issue requests to
+        127.0.0.1:8765, so the network boundary alone does not protect the
+        console. A browser always labels a cross-site request with an Origin
+        (or Referer) whose authority differs from Host, while a same-origin
+        request always matches it. Comparing the two therefore needs no
+        knowledge of this machine's own addresses and cannot reject a
+        legitimate LAN request, whichever address, hostname or proxy the user
+        reaches the console through. Requests carrying neither header are not
+        from a browser and are left alone. Top-level static UI navigation
+        allows a foreign Referer so bookmarks or LAN dashboards can open it.
+        """
+        host = (self.headers.get("Host", "") or "").strip().lower()
+        headers_to_check = ("Origin",) if allow_foreign_referer else ("Origin", "Referer")
+        for header in headers_to_check:
+            value = self.headers.get(header, "")
+            if not value:
+                continue
+            parsed = urlsplit(value)
+            origin_authority = _normalize_authority(parsed.netloc, parsed.scheme)
+            host_authority = _normalize_authority(host, parsed.scheme)
+            if not origin_authority or origin_authority != host_authority:
+                append_log_file(
+                    f"已拒绝跨站请求（{header}={value[:80]}，Host={host[:80]}）"
+                )
+                self.close_connection = True
+                self._send_json(403, {"error": "拒绝跨站请求"})
+                return True
+            break
+        return False
+
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlsplit(self.path)
         path = parsed.path
+        allow_foreign_referer = path in {"/", "/index.html", "/styles.css", "/app.js", "/favicon.ico"}
+        if self._reject_foreign_request(allow_foreign_referer=allow_foreign_referer):
+            return
         query = parse_qs(parsed.query)
 
         # Public static routes & auth status
@@ -497,6 +554,8 @@ class ArchiverRequestHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "接口不存在"})
 
     def do_POST(self) -> None:  # noqa: N802
+        if self._reject_foreign_request():
+            return
         path = urlsplit(self.path).path
 
         if path == "/api/auth/login":
@@ -545,6 +604,10 @@ class ArchiverRequestHandler(BaseHTTPRequestHandler):
                 task = self.server.service.start_import_cookie(
                     cookie_text, str(username) if username is not None else None
                 )
+                return self._send_json(202, {"started": True, "task": task})
+
+            if path == "/api/actions/verify-firefox":
+                task = self.server.service.start_verify_firefox()
                 return self._send_json(202, {"started": True, "task": task})
 
             if path == "/api/actions/clear-session":
@@ -607,6 +670,8 @@ class ArchiverRequestHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "接口不存在"})
 
     def do_PUT(self) -> None:  # noqa: N802
+        if self._reject_foreign_request():
+            return
         path = urlsplit(self.path).path
         if not self._require_auth():
             return
@@ -633,9 +698,14 @@ class ArchiverRequestHandler(BaseHTTPRequestHandler):
             if output is None or not author_id:
                 return self._send_json(400, {"error": "缺少归档目录或作者 ID"})
             alias = str(body.get("alias") or "").strip()
-            db = ArchiveDatabase(output)
+            try:
+                db = self._open_archive_for_write(output)
+            except FileNotFoundError as exc:
+                return self._send_json(404, {"error": str(exc)})
             try:
                 db.set_author_alias(author_id, alias)
+            except sqlite3.Error as exc:
+                return self._send_json(409, {"error": f"归档数据库暂时不可写：{exc}"})
             finally:
                 db.close()
             return self._send_json(200, {"ok": True, "alias": alias})
@@ -646,9 +716,14 @@ class ArchiverRequestHandler(BaseHTTPRequestHandler):
             if output is None or not author_id:
                 return self._send_json(400, {"error": "缺少归档目录或作者 ID"})
             starred = bool(body.get("starred", True))
-            db = ArchiveDatabase(output)
+            try:
+                db = self._open_archive_for_write(output)
+            except FileNotFoundError as exc:
+                return self._send_json(404, {"error": str(exc)})
             try:
                 found = db.set_author_starred(author_id, starred)
+            except sqlite3.Error as exc:
+                return self._send_json(409, {"error": f"归档数据库暂时不可写：{exc}"})
             finally:
                 db.close()
             if not found:

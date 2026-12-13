@@ -16,7 +16,7 @@ from archiver.config import (
     append_log_file,
     load_settings,
 )
-from archiver.errors import ArchiveInUseError
+from archiver.errors import ArchiveInUseError, SettingsCorruptError
 from archiver.scheduler import ArchiverService
 from archiver.server import ArchiverHTTPServer
 from archiver.startup import stop_service_task
@@ -30,7 +30,11 @@ def _service_url(port: int) -> str:
 
 def _run_tray() -> int:
     """Standalone notification-area helper inside the signed-in desktop session."""
-    settings = load_settings()
+    try:
+        settings = load_settings()
+    except SettingsCorruptError as exc:
+        append_log_file(f"启动中止：{exc}")
+        return 1
     port = int(settings.get("port") or DEFAULT_PORT)
     url = _service_url(port)
 
@@ -56,7 +60,11 @@ def _run_tray() -> int:
 
 
 def _run_service(*, open_browser: bool, host: str | None, port: int | None) -> int:
-    settings = load_settings()
+    try:
+        settings = load_settings()
+    except SettingsCorruptError as exc:
+        append_log_file(f"启动中止：{exc}")
+        return 1
     bind_host = host or str(settings.get("host") or DEFAULT_HOST)
     bind_port = int(port or settings.get("port") or DEFAULT_PORT)
     browser_url = _service_url(bind_port)
@@ -70,7 +78,12 @@ def _run_service(*, open_browser: bool, host: str | None, port: int | None) -> i
             webbrowser.open(browser_url)
         return 0
 
-    service = ArchiverService(start_scheduler=True)
+    try:
+        service = ArchiverService(start_scheduler=True)
+    except SettingsCorruptError as exc:
+        append_log_file(f"启动中止：{exc}")
+        instance_lock.release()
+        return 1
     server = ArchiverHTTPServer((bind_host, bind_port), service)
     append_log_file(f"{APP_TITLE}后台服务启动成功，监听 {bind_host}:{bind_port}。")
     stopping = threading.Event()

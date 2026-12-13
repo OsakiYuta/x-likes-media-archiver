@@ -11,7 +11,12 @@ import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from archiver.browser import import_cookie_header, parse_cookie_header
+from archiver.browser import (
+    detect_login_state,
+    import_cookie_header,
+    parse_cookie_header,
+    read_signed_in_handle,
+)
 from archiver.config import MAX_BACKUPS, interval_label
 from archiver.downloader import download_media, retry_media_rows
 from archiver.engine import LikesArchiver
@@ -31,7 +36,9 @@ from archiver.parser import (
     DownloadReceipt,
     Media,
     Tweet,
+    embedded_likes_from_body,
     empty_timeline_error,
+    is_user_timeline_payload,
     likes_response_has_known_structure,
     merge_likes_pages,
     parse_likes_response,
@@ -153,6 +160,45 @@ class LikesParserTests(unittest.TestCase):
         self.assertEqual(tweets[0].author_id, "42")
         self.assertEqual(tweets[0].author_handle, "publisher")
         self.assertEqual(tweets[0].author_name, "发布者显示名")
+
+    def test_parser_reads_favorites_by_time_timeline_entries(self):
+        node = {
+            "__typename": "Tweet",
+            "rest_id": "100",
+            "core": {
+                "user_results": {
+                    "result": {"__typename": "User", "rest_id": "42", "legacy": {"screen_name": "publisher"}}
+                }
+            },
+            "legacy": {"full_text": "hello"},
+        }
+        payload = {
+            "data": {
+                "user_result_by_rest_id": {
+                    "result": {
+                        "favorites_by_time_timeline_v2": {
+                            "timeline": {
+                                "instructions": [
+                                    {
+                                        "entries": [
+                                            {
+                                                "content": {
+                                                    "content": {
+                                                        "tweet_results": {"result": node}
+                                                    }
+                                                }
+                                            }
+                                        ]
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        tweets = parse_likes_response(payload)
+        self.assertEqual([tweet.post_id for tweet in tweets], ["100"])
 
     def test_merging_pages_keeps_likes_request_order_not_post_id_order(self):
         def tweet(post_id: str) -> Tweet:
@@ -986,6 +1032,313 @@ class RetryMediaTests(unittest.TestCase):
                 self.assertEqual(row[1], "bad content type")
             finally:
                 database.close()
+
+
+class UserTimelineSniffTests(unittest.TestCase):
+    def test_user_timeline_payloads_are_recognized_and_home_rejected(self):
+        self.assertTrue(is_user_timeline_payload({"data": {"user": {"result": {}}}}))
+        self.assertTrue(
+            is_user_timeline_payload({"data": {"user_result_by_rest_id": {"result": {}}}})
+        )
+        self.assertFalse(
+            is_user_timeline_payload({"data": {"home": {}, "user_result_by_rest_id": {}}})
+        )
+        self.assertFalse(is_user_timeline_payload({"data": {"home": {"home_timeline_urt": {}}}}))
+        self.assertFalse(is_user_timeline_payload({"data": {}}))
+        self.assertFalse(is_user_timeline_payload(None))
+        self.assertFalse(is_user_timeline_payload([1, 2]))
+
+
+class EmbeddedBodyTests(unittest.TestCase):
+    @staticmethod
+    def _record(**fields) -> dict:
+        record = {
+            "core": {
+                "created_at_ms": fields["created_at_ms"],
+                "name": fields["name"],
+                "screen_name": fields["screen_name"],
+            },
+            "created_at_ms": fields["created_at_ms"],
+            "display_text_range": [0, 5],
+            "full_text": fields["full_text"],
+            "hashtag_entities": [],
+            "edit_tweet_ids": [fields["post_id"]],
+            "user_id_str": fields["user_id"],
+        }
+        record.update(fields.get("extra", {}))
+        return record
+
+    def _body(self) -> str:
+        quote_wrapper = self._record(
+            created_at_ms=1700000000001, name="乙", screen_name="author_b",
+            full_text="quote wrapper", post_id="222", user_id="6",
+            extra={
+                "quoted_status_permalink": {"expanded": "https://x.com/author_c/status/333"},
+                "quoted_tweet_results": {"id": "q1", "rest_id": "333"},
+            },
+        )
+        quoted_inner = self._record(
+            created_at_ms=1699999999000, name="丙", screen_name="author_c",
+            full_text="quoted text", post_id="333", user_id="7",
+        )
+        photo_post = self._record(
+            created_at_ms=1700000000002, name="作者甲", screen_name="author_a",
+            full_text="photo post", post_id="111", user_id="5",
+            extra={
+                "extended_entities": {"media": [
+                    {"type": "photo", "media_url_https": "https://pbs.twimg.com/media/abc.jpg?format=jpg&name=large"},
+                    {"type": "photo", "media_url_https": "https://pbs.twimg.com/media/abc.jpg?format=jpg&name=large"},
+                ]},
+                "note_tweet": {"note_tweet_results": {"id": "n1", "result": {"text": "long note body"}}},
+            },
+        )
+        video_post = self._record(
+            created_at_ms=1700000000003, name="丁", screen_name="author_d",
+            full_text="video post", post_id="444", user_id="8",
+            extra={
+                "extended_entities": {"media": [
+                    {"type": "video", "video_info": {"variants": [
+                        {"bitrate": 832000, "content_type": "application/x-mpegURL", "url": "https://video.twimg.com/hls.m3u8"},
+                        {"bitrate": 2176000, "content_type": "video/mp4", "url": "https://video.twimg.com/high.mp4?tag=12"},
+                    ]}},
+                ]},
+            },
+        )
+        timeline = json.dumps(
+            [quote_wrapper, quoted_inner, photo_post, video_post],
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        return json.dumps({"data": timeline}, ensure_ascii=False)
+
+    def test_extracted_likes_keep_order_and_exclude_quoted_records(self):
+        tweets = embedded_likes_from_body(self._body())
+        self.assertEqual([tweet.post_id for tweet in tweets], ["222", "111", "444"])
+
+    def test_author_fields_come_from_the_nearest_core_block(self):
+        tweets = embedded_likes_from_body(self._body())
+        wrapper = tweets[0]
+        self.assertEqual((wrapper.author_handle, wrapper.author_id, wrapper.author_name), ("author_b", "6", "乙"))
+        self.assertEqual(wrapper.post_url, "https://x.com/author_b/status/222")
+        self.assertEqual(wrapper.created_at, "Tue Nov 14 22:13:20 +0000 2023")
+
+    def test_note_text_beats_truncated_full_text_and_media_urls_upgraded(self):
+        tweets = embedded_likes_from_body(self._body())
+        photo = tweets[1]
+        self.assertEqual(photo.text, "long note body")
+        self.assertEqual(
+            photo.media,
+            (Media("https://pbs.twimg.com/media/abc.jpg?format=jpg&name=orig", "image", "jpg"),),
+        )
+        video = tweets[2]
+        self.assertEqual(video.text, "video post")
+        self.assertEqual(
+            video.media,
+            (Media("https://video.twimg.com/high.mp4?tag=12", "video", "mp4"),),
+        )
+
+    def test_media_url_stops_before_a_unescaped_closing_quote(self):
+        # The history page mixes escaped field names with an unescaped quote
+        # after media_url_https; a greedy escaped-string capture would swallow
+        # the following JSON and produce a 404 media URL.
+        body = self._body().replace(
+            'https://pbs.twimg.com/media/abc.jpg?format=jpg&name=large\\"',
+            'https://pbs.twimg.com/media/abc.jpg","original_info\\"',
+        )
+        tweets = embedded_likes_from_body(body)
+        photo = next(tweet for tweet in tweets if tweet.post_id == "111")
+        self.assertEqual(
+            photo.media,
+            (Media("https://pbs.twimg.com/media/abc.jpg?name=orig", "image", "jpg"),),
+        )
+
+    def test_bodies_without_embedded_tweets_yield_nothing(self):
+        self.assertEqual(embedded_likes_from_body(""), [])
+        self.assertEqual(embedded_likes_from_body("<html><body>plain</body></html>"), [])
+
+    def test_multi_video_tweet_keeps_best_variant_for_each_video(self):
+        record = self._record(
+            created_at_ms=1700000000010,
+            name="双视频",
+            screen_name="author_mv",
+            full_text="two videos",
+            post_id="555",
+            user_id="9",
+            extra={
+                "extended_entities": {
+                    "media": [
+                        {
+                            "type": "video",
+                            "video_info": {
+                                "variants": [
+                                    {"bitrate": 400000, "content_type": "video/mp4", "url": "https://video.twimg.com/v1_low.mp4"},
+                                    {"bitrate": 1200000, "content_type": "video/mp4", "url": "https://video.twimg.com/v1_high.mp4"},
+                                ]
+                            },
+                        },
+                        {
+                            "type": "video",
+                            "video_info": {
+                                "variants": [
+                                    {"bitrate": 500000, "content_type": "video/mp4", "url": "https://video.twimg.com/v2_low.mp4"},
+                                    {"bitrate": 2400000, "content_type": "video/mp4", "url": "https://video.twimg.com/v2_high.mp4"},
+                                ]
+                            },
+                        },
+                    ]
+                }
+            },
+        )
+        body = json.dumps({"data": json.dumps([record], separators=(",", ":"))})
+        tweets = embedded_likes_from_body(body)
+        self.assertEqual(len(tweets), 1)
+        self.assertEqual(
+            [m.source_url for m in tweets[0].media],
+            ["https://video.twimg.com/v1_high.mp4", "https://video.twimg.com/v2_high.mp4"],
+        )
+
+    def test_edited_tweet_uses_latest_edit_id_and_ignores_mention_screen_name(self):
+        record = self._record(
+            created_at_ms=1700000000020,
+            name="作者",
+            screen_name="real_author",
+            full_text="edited post",
+            post_id="100",
+            user_id="10",
+        )
+        record["edit_tweet_ids"] = ["100", "101"]
+        # Simulate a mention/reply screen_name serialized between core and created_at_ms
+        raw_inner = json.dumps([record], separators=(",", ":"), ensure_ascii=False).replace(
+            '"created_at_ms":1700000000020,"display_text_range"',
+            '"in_reply_to_screen_name":"mentioned_other","screen_name":"mentioned_other","created_at_ms":1700000000020,"display_text_range"',
+            1,
+        )
+        body = json.dumps({"data": raw_inner}, ensure_ascii=False)
+        tweets = embedded_likes_from_body(body)
+        self.assertEqual(len(tweets), 1)
+        self.assertEqual(tweets[0].post_id, "101")
+        self.assertEqual(tweets[0].author_handle, "real_author")
+        self.assertEqual(tweets[0].author_name, "作者")
+
+
+class LoginStateTests(unittest.TestCase):
+    @staticmethod
+    def _page_with_probe(probe: object) -> Mock:
+        page = Mock()
+        page.evaluate.return_value = probe
+        return page
+
+    def test_login_detection_works_when_testids_are_stripped(self):
+        new_dom = {"account": False, "avatar": True, "compose": True, "login": False, "column": True}
+        self.assertEqual(detect_login_state(self._page_with_probe(new_dom)), "logged-in")
+        stripped_dom = {"account": False, "avatar": False, "compose": False, "login": True, "column": False}
+        self.assertEqual(detect_login_state(self._page_with_probe(stripped_dom)), "logged-out")
+        shell_dom = {"account": False, "avatar": False, "compose": False, "login": False, "column": True}
+        self.assertEqual(detect_login_state(self._page_with_probe(shell_dom)), "shell-only")
+
+    def test_login_detection_fails_closed_on_broken_pages(self):
+        self.assertEqual(detect_login_state(self._page_with_probe(None)), "unknown")
+        broken = Mock()
+        broken.evaluate.side_effect = RuntimeError("page closed")
+        self.assertEqual(detect_login_state(broken), "unknown")
+
+    def test_read_signed_in_handle_scopes_dom_and_normalizes(self):
+        page = Mock()
+        page.evaluate.return_value = " /@Owner_Name "
+        self.assertEqual(read_signed_in_handle(page), "owner_name")
+        script = page.evaluate.call_args[0][0]
+        self.assertIn('header[role="banner"]', script)
+        self.assertNotIn("document.querySelector('img[src*=\"profile_images\"]')", script)
+
+
+class GraphQLCaptureScopingTests(unittest.TestCase):
+    def test_unrelated_graphql_403_and_errors_do_not_abort_hashed_likes_timeline(self):
+        likes_payload = {
+            "data": {
+                "user_result_by_rest_id": {
+                    "result": {
+                        "favorites_by_time_timeline_v2": {
+                            "timeline": {
+                                "instructions": [
+                                    {
+                                        "entries": [
+                                            {
+                                                "content": {
+                                                    "content": {
+                                                        "tweet_results": {
+                                                            "result": {
+                                                                "__typename": "Tweet",
+                                                                "rest_id": "9001",
+                                                                "core": {
+                                                                    "user_results": {
+                                                                        "result": {
+                                                                            "__typename": "User",
+                                                                            "rest_id": "42",
+                                                                            "legacy": {"screen_name": "pub"},
+                                                                        }
+                                                                    }
+                                                                },
+                                                                "legacy": {"full_text": "ok"},
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        ]
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        handlers: dict[str, list] = {"request": [], "response": []}
+        page = Mock()
+        page.url = "https://x.com/owner/likes"
+        page.on.side_effect = lambda event, fn: handlers[event].append(fn)
+
+        def fake_goto(url: str, **_kwargs):
+            # 1) Unrelated GraphQL 403
+            r403 = Mock(url="https://x.com/i/api/graphql/xyz/OtherOp", status=403)
+            # 2) Unrelated GraphQL payload with non-empty data and rate-limit error
+            r_err = Mock(
+                url="https://x.com/i/api/graphql/xyz/SidebarOp",
+                status=200,
+            )
+            r_err.json.return_value = {"data": {"viewer": {}}, "errors": [{"code": 88}]}
+            # 3) Hashed likes timeline payload (no "likes" in URL)
+            r_likes = Mock(
+                url="https://x.com/i/api/graphql/abc123/HashOp",
+                status=200,
+                request=Mock(method="GET", url="https://x.com/i/api/graphql/abc123/HashOp", post_data=""),
+            )
+            r_likes.json.return_value = likes_payload
+            for resp in (r403, r_err, r_likes):
+                for fn in handlers["response"]:
+                    fn(resp)
+
+        page.goto.side_effect = fake_goto
+        context = Mock()
+        context.pages = [page]
+        context.cookies.return_value = []
+        playwright_cm = Mock(__enter__=Mock(return_value=Mock()), __exit__=Mock(return_value=False))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / "archive"
+            archiver = LikesArchiver(output, "owner", max_posts=1, log=lambda _m: None)
+            with (
+                patch("archiver.config.APP_DIR", root),
+                patch("archiver.engine.sync_playwright", return_value=playwright_cm),
+                patch("archiver.engine.launch_x_browser", return_value=context),
+                patch("archiver.engine.extract_user_agent", return_value="UA"),
+                patch.object(LikesArchiver, "_archive_posts", return_value=(0, 0, 0)) as archive_mock,
+            ):
+                archiver.run(automatic=False)
+            archive_mock.assert_called_once()
+            archived_posts = archive_mock.call_args[0][0]
+            self.assertEqual([t.post_id for t in archived_posts], ["9001"])
 
 
 if __name__ == "__main__":

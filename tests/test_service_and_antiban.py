@@ -2,12 +2,14 @@ import hashlib
 import io
 import json
 import os
+import sqlite3
 import tempfile
 import threading
 import unittest
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import requests
@@ -17,26 +19,34 @@ from archiver import __version__
 from archiver.browser import build_clean_user_agent, parse_cookie_header
 from archiver.config import (
     DEFAULT_HOST,
+    MAX_BACKUPS,
+    MAX_RESTORE_SNAPSHOTS,
     _is_fallback_profile_path,
     _windows_token_profile_dir,
     hash_password,
+    load_settings,
     resolve_local_app_data,
     resolve_user_profile_env,
     verify_password,
+    write_settings_dict,
 )
 from archiver.updater import UpdateChecker, is_newer_version
 from archiver.downloader import download_media, retry_media_rows
 from archiver.engine import trailing_archived_streak
-from archiver.errors import LoginRequiredError, risk_error_from_graphql_errors
+from archiver.errors import LoginRequiredError, SettingsCorruptError, risk_error_from_graphql_errors
 from archiver.notifier import build_webhook_payload
 from archiver.parser import DownloadReceipt, Media, Tweet
 from archiver.scheduler import ArchiverService, compute_next_run_time, is_in_quiet_hours
 from archiver.server import ArchiverHTTPServer
 from archiver.storage import (
     ArchiveDatabase,
+    backup_database,
+    backup_dir_for,
+    list_backups,
     read_archive_authors,
     read_archive_insights,
     resolve_media_path,
+    restore_database,
     save_post_metadata,
     store_media_path,
 )
@@ -865,6 +875,186 @@ class UpdateCheckerTests(unittest.TestCase):
                         st_after = json.loads(resp.read().decode("utf-8"))
                     self.assertTrue(st_after["update"]["has_update"])
                     self.assertEqual(st_after["update"]["latest_version"], "9.9.0")
+                finally:
+                    svc.stop()
+                    server.shutdown()
+                    server.server_close()
+
+
+class SecurityAndHardeningTests(unittest.TestCase):
+    def test_verify_password_strips_surrounding_whitespace_like_hash(self):
+        stored = hash_password("  my-pass  ")
+        self.assertTrue(verify_password("my-pass", stored))
+        self.assertTrue(verify_password("  my-pass\n", stored))
+        self.assertFalse(verify_password("wrong", stored))
+
+    def test_settings_corrupt_recovers_from_bak_and_fails_closed_without_bak(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_path = root / "settings.json"
+            with (
+                patch("archiver.config.APP_DIR", root),
+                patch("archiver.config.SETTINGS_PATH", settings_path),
+            ):
+                write_settings_dict({"output_dir": "D:/GoodArchive", "username": "owner"})
+                settings_path.write_text("{corrupt", encoding="utf-8")
+                recovered = load_settings()
+                self.assertEqual(recovered["output_dir"], "D:/GoodArchive")
+                self.assertEqual(recovered["username"], "owner")
+
+                bak_path = root / "settings.json.bak"
+                bak_path.write_text("{also-corrupt", encoding="utf-8")
+                with self.assertRaises(SettingsCorruptError):
+                    load_settings()
+                self.assertTrue(settings_path.is_file(), "坏文件不得被删除")
+                log_text = (root / "app.log").read_text(encoding="utf-8")
+                self.assertIn("已停止启动", log_text)
+
+    def test_backup_and_restore_prune_both_families_to_their_caps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            db = ArchiveDatabase(output)
+            db.close()
+            bdir = backup_dir_for(output)
+            bdir.mkdir(parents=True, exist_ok=True)
+            for idx in range(MAX_BACKUPS + 2):
+                p = bdir / f"x_likes_archive_20260101_{idx:06d}.db"
+                p.write_bytes(b"old")
+                os.utime(p, (1000 + idx, 1000 + idx))
+            for idx in range(MAX_RESTORE_SNAPSHOTS + 2):
+                p = bdir / f"x_likes_archive_20260101_{idx:06d}_before_restore.db"
+                p.write_bytes(b"snap")
+                os.utime(p, (2000 + idx, 2000 + idx))
+
+            latest = backup_database(output)
+            restore_database(output, latest)
+
+            all_backups = list_backups(output)
+            regular = [p for p in all_backups if "_before_restore" not in p.name]
+            snapshots = [p for p in all_backups if "_before_restore" in p.name]
+            self.assertEqual(len(regular), MAX_BACKUPS)
+            self.assertEqual(len(snapshots), MAX_RESTORE_SNAPSHOTS)
+
+    def test_open_existing_handles_author_star_alias_and_409_on_locked_db(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "archive"
+            archive.mkdir(parents=True, exist_ok=True)
+            db = ArchiveDatabase(archive)
+            tweet = Tweet("1", "author_1", "pub", "hi", "", "https://x.com/pub/status/1", ())
+            db.touch_post(tweet)
+            db.author_folder_for(tweet)
+            db.close()
+
+            settings_path = root / "settings.json"
+            settings_path.write_text(json.dumps({"output_dir": str(archive)}), encoding="utf-8")
+            with (
+                patch("archiver.config.APP_DIR", root),
+                patch("archiver.config.SETTINGS_PATH", settings_path),
+                patch("archiver.scheduler.APP_DIR", root),
+                patch("archiver.scheduler.read_autostart_state", return_value={"registered": False}),
+            ):
+                svc = ArchiverService(start_scheduler=False)
+                server = ArchiverHTTPServer(("127.0.0.1", 0), svc)
+                port = server.server_address[1]
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    base = f"http://127.0.0.1:{port}"
+                    req_star = Request(
+                        f"{base}/api/authors/author_1/star",
+                        data=json.dumps({"starred": True}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="PUT",
+                    )
+                    with urlopen(req_star, timeout=5) as resp:
+                        self.assertEqual(resp.status, 200)
+                        self.assertTrue(json.loads(resp.read().decode("utf-8"))["is_starred"])
+
+                    req_alias = Request(
+                        f"{base}/api/authors/author_1/alias",
+                        data=json.dumps({"alias": "备注名"}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="PUT",
+                    )
+                    with urlopen(req_alias, timeout=5) as resp:
+                        self.assertEqual(resp.status, 200)
+
+                    with patch.object(ArchiveDatabase, "set_author_starred", side_effect=sqlite3.OperationalError("database is locked")):
+                        req_locked = Request(
+                            f"{base}/api/authors/author_1/star",
+                            data=json.dumps({"starred": False}).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                            method="PUT",
+                        )
+                        with self.assertRaises(HTTPError) as ctx:
+                            urlopen(req_locked, timeout=5)
+                        self.assertEqual(ctx.exception.code, 409)
+                        ctx.exception.close()
+                finally:
+                    svc.stop()
+                    server.shutdown()
+                    server.server_close()
+
+    def test_cross_site_guard_allows_ui_navigation_and_blocks_foreign_api(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_path = root / "settings.json"
+            settings_path.write_text("{}", encoding="utf-8")
+            with (
+                patch("archiver.config.APP_DIR", root),
+                patch("archiver.config.SETTINGS_PATH", settings_path),
+                patch("archiver.scheduler.APP_DIR", root),
+                patch("archiver.scheduler.read_autostart_state", return_value={"registered": False}),
+            ):
+                svc = ArchiverService(start_scheduler=False)
+                server = ArchiverHTTPServer(("127.0.0.1", 0), svc)
+                port = server.server_address[1]
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    base = f"http://127.0.0.1:{port}"
+
+                    # External dashboard link opening Web UI (foreign Referer on GET /) -> 200
+                    req_nav = Request(f"{base}/", headers={"Referer": "http://router.local/apps"})
+                    with urlopen(req_nav, timeout=5) as resp:
+                        self.assertEqual(resp.status, 200)
+
+                    # Same-origin Origin & default-port normalization -> 200
+                    req_same = Request(f"{base}/api/status", headers={"Origin": base})
+                    with urlopen(req_same, timeout=5) as resp:
+                        self.assertEqual(resp.status, 200)
+                    req_norm = Request(
+                        f"{base}/api/status",
+                        headers={"Host": "nas.local:80", "Origin": "http://nas.local"},
+                    )
+                    with urlopen(req_norm, timeout=5) as resp:
+                        self.assertEqual(resp.status, 200)
+
+                    # Cross-site requests -> 403
+                    blocked = [
+                        Request(f"{base}/", headers={"Origin": "http://evil.example"}),
+                        Request(f"{base}/api/status", headers={"Origin": "http://evil.example"}),
+                        Request(f"{base}/api/status", headers={"Referer": "http://evil.example/p"}),
+                        Request(f"{base}/api/status", headers={"Origin": "null"}),
+                        Request(
+                            f"{base}/api/actions/cancel",
+                            data=b"{}",
+                            headers={"Origin": "http://evil.example", "Content-Type": "application/json"},
+                            method="POST",
+                        ),
+                        Request(
+                            f"{base}/api/settings",
+                            data=b"{}",
+                            headers={"Referer": "http://evil.example/p", "Content-Type": "application/json"},
+                            method="PUT",
+                        ),
+                    ]
+                    for req in blocked:
+                        with self.assertRaises(HTTPError, msg=f"Expected 403 for {req.full_url} {req.headers}") as ctx:
+                            urlopen(req, timeout=5)
+                        self.assertEqual(ctx.exception.code, 403)
+                        ctx.exception.close()
                 finally:
                     svc.stop()
                     server.shutdown()

@@ -49,6 +49,14 @@
       .replace(/'/g, "&#39;");
   }
 
+  function prefersReducedMotion() {
+    return Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  }
+
+  function scrollToTop() {
+    window.scrollTo({ top: 0, behavior: prefersReducedMotion() ? "auto" : "smooth" });
+  }
+
   function fmtTime(iso) {
     if (!iso) return "-";
     const d = new Date(iso);
@@ -234,18 +242,45 @@
     $("btn-retry-failed").disabled = busy || !(status.insights && status.insights.failed_count > 0);
     $("btn-backup-db").disabled = busy;
     $("btn-verify-db").disabled = busy;
+    $("login-verify-btn").disabled = busy;
 
-    $("header-session-badge").textContent = status.has_session ? "会话已就绪" : "尚未导入 Cookie";
-    $("header-session-badge").className = "pill " + (status.has_session ? "pill-ok" : "pill-warn");
+    $("header-session-badge").textContent = status.login_paused
+      ? "等待 Firefox 登录"
+      : status.has_session
+        ? status.login_source === "firefox" && status.firefox_account_screen_name
+          ? `会话：@${status.firefox_account_screen_name}`
+          : "会话已就绪"
+        : "尚未配置登录";
+    $("header-session-badge").className =
+      "pill " + (status.has_session && !status.login_paused ? "pill-ok" : "pill-warn");
+
+    const sourceError =
+      status.login_source === "firefox" ? status.cookie_source_error || "" : "";
+    if (status.login_paused || sourceError) {
+      $("login-banner").classList.remove("hidden");
+      $("login-banner-title").textContent = status.login_paused
+        ? "Firefox 登录态失效 · 等待重新登录"
+        : "Firefox 登录来源不可用 · 已停止归档";
+      $("login-banner-reason").textContent = status.login_paused
+        ? status.login_pause_reason || "请在 Firefox 中重新登录 x.com，程序会自动恢复。"
+        : sourceError;
+    } else {
+      $("login-banner").classList.add("hidden");
+    }
 
     if (status.risk_paused) {
       $("header-auto-badge").textContent = "风控已熔断";
       $("header-auto-badge").className = "pill pill-danger";
       $("risk-banner").classList.remove("hidden");
       $("risk-banner-reason").textContent = status.risk_pause_reason || "X 返回受限信号，请核查账号或更新 Cookie。";
+      $("risk-import-btn").textContent =
+        status.login_source === "firefox" ? "重新读取 Firefox 登录" : "重新导入 Cookie";
     } else {
       $("risk-banner").classList.add("hidden");
-      if (status.auto_enabled) {
+      if (status.login_paused) {
+        $("header-auto-badge").textContent = "等待登录恢复";
+        $("header-auto-badge").className = "pill pill-warn";
+      } else if (status.auto_enabled) {
         $("header-auto-badge").textContent = status.in_quiet_hours ? "夜间静默中" : "自动同步已开启";
         $("header-auto-badge").className = "pill " + (status.in_quiet_hours ? "pill-warn" : "pill-ok");
       } else {
@@ -263,6 +298,15 @@
       dot.className = "dot dot-busy";
       $("status-title").textContent = status.active_task.label;
       $("status-detail").textContent = status.active_task.automatic ? "后台子进程正在增量检查…" : "独立子进程正在执行任务…";
+    } else if (status.login_paused) {
+      dot.className = "dot dot-danger";
+      $("status-title").textContent = "等待 Firefox 登录";
+      $("status-detail").textContent =
+        status.login_pause_reason || "检测到 Firefox 重新登录后会自动恢复自动同步";
+    } else if (status.login_source === "firefox" && status.cookie_source_error) {
+      dot.className = "dot dot-danger";
+      $("status-title").textContent = "Firefox 登录来源不可用";
+      $("status-detail").textContent = status.cookie_source_error;
     } else {
       dot.className = "dot dot-idle";
       $("status-title").textContent = "服务运行中";
@@ -282,6 +326,7 @@
     if (state.view === "runs") renderRunsFromInsights(status.insights);
     if (state.view === "maintenance" && !busy) loadMaintenance();
     renderUpdateInfo(status.update, status.version);
+    syncCookieSourceUi();
   }
 
   function renderUpdateInfo(update, version) {
@@ -347,11 +392,53 @@
   }
 
   // ---- Settings ----
+  function selectedCookieSource() {
+    const checked = document.querySelector('input[name="cookie-source"]:checked');
+    return checked ? checked.value : "manual";
+  }
+
+  function setCookieSource(value) {
+    const target = value === "firefox" ? $("source-firefox") : $("source-manual");
+    if (target) target.checked = true;
+  }
+
+  function syncCookieSourceUi() {
+    const firefox = selectedCookieSource() === "firefox";
+    $("firefox-path-field").classList.toggle("hidden", !firefox);
+    $("btn-verify-firefox").disabled = Boolean((state.status || {}).busy);
+    const status = state.status || {};
+    const settings = state.settings || {};
+    const bound =
+      status.login_source === "firefox"
+        ? status.firefox_account_screen_name || ""
+        : settings.firefox_account_screen_name || "";
+    let hint = "";
+    if (!firefox) {
+      hint = status.has_session
+        ? "当前使用本机保存的 Cookie 会话；失效后点击“导入 Cookie”重新导入。"
+        : "尚未导入 Cookie：点击“导入 Cookie”建立会话，导入后长期复用。";
+    } else if (status.cookie_source_error) {
+      hint = `登录来源不可用：${status.cookie_source_error}`;
+    } else if (bound) {
+      hint = `已绑定 @${bound}；每次同步前自动读取该 profile 的 cookies.sqlite（只读副本）。`;
+    } else {
+      hint = "尚未绑定账号：点击“读取并校验”，或直接开始同步由程序自动校验。";
+    }
+    const savedSource = settings.cookie_source === "firefox" ? "firefox" : "manual";
+    if (firefox !== (savedSource === "firefox")) {
+      hint += "（该选择尚未保存，点击“保存全部设置”生效）";
+    }
+    $("login-source-hint").textContent = hint;
+  }
+
   async function loadSettings() {
     const s = await api("/api/settings");
     state.settings = s;
     $("set-output-dir").value = s.output_dir || "";
     $("set-username").value = s.username || "";
+    setCookieSource(s.cookie_source === "firefox" ? "firefox" : "manual");
+    $("set-firefox-path").value = s.firefox_profile_path || "";
+    syncCookieSourceUi();
     $("set-max-posts").value = s.max_posts ?? 100;
     $("set-early-stop").value = s.early_stop_consecutive ?? 10;
     $("set-auto-enabled").checked = Boolean(s.auto_enabled);
@@ -399,6 +486,8 @@
     const payload = {
       output_dir: $("set-output-dir").value.trim(),
       username: $("set-username").value.trim(),
+      cookie_source: selectedCookieSource(),
+      firefox_profile_path: $("set-firefox-path").value.trim(),
       max_posts: Number($("set-max-posts").value || 100),
       early_stop_consecutive: Number($("set-early-stop").value || 10),
       auto_enabled: $("set-auto-enabled").checked,
@@ -489,14 +578,61 @@
   });
 
   const openCookieModal = () => {
+    setCookieSource("manual");
+    syncCookieSourceUi();
     $("cookie-textarea").value = "";
     $("cookie-modal").classList.remove("hidden");
   };
   $("btn-open-cookie-modal").addEventListener("click", openCookieModal);
-  $("risk-import-btn").addEventListener("click", openCookieModal);
+  $("risk-import-btn").addEventListener("click", () => {
+    if (selectedCookieSource() === "firefox") {
+      startFirefoxVerify();
+    } else {
+      openCookieModal();
+    }
+  });
+
+  document.querySelectorAll('input[name="cookie-source"]').forEach((el) => {
+    el.addEventListener("change", syncCookieSourceUi);
+  });
+
+  async function startFirefoxVerify() {
+    try {
+      setCookieSource("firefox");
+      syncCookieSourceUi();
+      // Persist the source/path first so the worker reads the same values the
+      // user just typed, even before the whole settings form is submitted.
+      const saved = await api("/api/settings", {
+        method: "PUT",
+        body: JSON.stringify({
+          username: $("set-username").value.trim(),
+          cookie_source: "firefox",
+          firefox_profile_path: $("set-firefox-path").value.trim(),
+        }),
+      });
+      state.settings = saved;
+      syncCookieSourceUi();
+      await api("/api/actions/verify-firefox", { method: "POST", body: "{}" });
+      toast("正在后台读取 Firefox Cookie 并校验账号…");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+  $("btn-verify-firefox").addEventListener("click", startFirefoxVerify);
+  $("login-verify-btn").addEventListener("click", startFirefoxVerify);
 
   $("btn-submit-cookie").addEventListener("click", async () => {
     try {
+      // Importing is the manual source's own entry point: switch to it so the
+      // next sync keeps using the pasted session instead of Firefox.
+      setCookieSource("manual");
+      syncCookieSourceUi();
+      await api("/api/settings", {
+        method: "PUT",
+        body: JSON.stringify({ cookie_source: "manual" }),
+      });
+      state.settings = { ...(state.settings || {}), cookie_source: "manual" };
+      syncCookieSourceUi();
       await api("/api/actions/import-cookie", {
         method: "POST",
         body: JSON.stringify({
@@ -512,7 +648,11 @@
   });
 
   $("btn-clear-session").addEventListener("click", async () => {
-    if (!confirm("确定清除本机 X 登录会话吗？之后需重新粘贴 Cookie。")) return;
+    const firefox = selectedCookieSource() === "firefox";
+    const message = firefox
+      ? "确定清除本机 X 登录会话吗？Firefox profile 不会被修改，下次同步会重新读取。"
+      : "确定清除本机 X 登录会话吗？之后需重新粘贴 Cookie。";
+    if (!confirm(message)) return;
     try {
       await api("/api/actions/clear-session", { method: "POST", body: "{}" });
       toast("已清除登录会话");
@@ -627,6 +767,7 @@
     $("author-sort").value = "random";
     state.authorsSeed = Math.floor(Math.random() * 1_000_000_000) + 1;
     loadAuthorsReset(0);
+    scrollToTop();
   });
 
   $("btn-starred-filter").addEventListener("click", () => {
@@ -638,10 +779,10 @@
   $("btn-refresh-authors").addEventListener("click", () => loadAuthorsReset(state.authorsStartPage));
   $("btn-authors-prev").addEventListener("click", loadPrevAuthorsPage);
   $("btn-authors-more").addEventListener("click", loadNextAuthorsPage);
-  $("btn-authors-top").addEventListener("click", () => window.scrollTo({ top: 0, behavior: "smooth" }));
+  $("btn-authors-top").addEventListener("click", scrollToTop);
   $("btn-detail-prev").addEventListener("click", loadPrevAuthorDetailPage);
   $("btn-detail-more").addEventListener("click", loadNextAuthorDetailPage);
-  $("btn-detail-top").addEventListener("click", () => window.scrollTo({ top: 0, behavior: "smooth" }));
+  $("btn-detail-top").addEventListener("click", scrollToTop);
 
   $("authors-jump-form").addEventListener("submit", (e) => {
     e.preventDefault();
@@ -654,7 +795,7 @@
     const targetPage = Math.min(totalPages, Math.max(1, Math.floor(raw)));
     $("authors-jump-input").value = String(targetPage);
     loadAuthorsReset(targetPage - 1);
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    scrollToTop();
   });
 
   $("detail-jump-form").addEventListener("submit", (e) => {
@@ -668,7 +809,7 @@
     const targetPage = Math.min(totalPages, Math.max(1, Math.floor(raw)));
     $("detail-jump-input").value = String(targetPage);
     loadAuthorDetailReset(targetPage - 1);
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    scrollToTop();
   });
 
   function updateStarredFilterButton() {
@@ -732,28 +873,39 @@
     slots.forEach((el) => deferredObserver.observe(el));
   }
 
-  // Videos get a real first-frame preview by attaching a muted <video> once
+  // Videos get a real frame as their cover by attaching a muted <video> once
   // the tile approaches the viewport; no server-side transcoding required.
+  // Frame zero is usually a black leader, a fade-in or a title card, so the
+  // cover is taken a quarter of the way into the clip instead.
+  const PREVIEW_SEEK_RATIO = 0.25;
+
+  function attachVideoPreview(el) {
+    const rel = el.getAttribute("data-video-src");
+    if (!rel) return;
+    el.removeAttribute("data-video-src");
+    const video = document.createElement("video");
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = "metadata";
+    video.tabIndex = -1;
+    video.setAttribute("aria-hidden", "true");
+    video.addEventListener("loadedmetadata", () => {
+      const duration = video.duration;
+      if (!Number.isFinite(duration) || duration <= 0) return;
+      // Stay just short of the end so the last frame is never requested.
+      video.currentTime = Math.min(duration * PREVIEW_SEEK_RATIO, Math.max(0, duration - 0.05));
+    });
+    video.addEventListener("loadeddata", () => el.classList.add("video-preview-ready"));
+    video.src = `/media/file?path=${encodeURIComponent(rel)}`;
+    el.prepend(video);
+  }
+
   let videoPreviewObserver = null;
   function hydrateVideoPreviews(root) {
     const slots = root.querySelectorAll("[data-video-src]");
     if (!slots.length) return;
-    const attach = (el) => {
-      const rel = el.getAttribute("data-video-src");
-      if (!rel) return;
-      el.removeAttribute("data-video-src");
-      const video = document.createElement("video");
-      video.muted = true;
-      video.playsInline = true;
-      video.preload = "metadata";
-      video.tabIndex = -1;
-      video.setAttribute("aria-hidden", "true");
-      video.src = `/media/file?path=${encodeURIComponent(rel)}#t=0.1`;
-      video.addEventListener("loadeddata", () => el.classList.add("video-preview-ready"));
-      el.prepend(video);
-    };
     if (!("IntersectionObserver" in window)) {
-      slots.forEach(attach);
+      slots.forEach(attachVideoPreview);
       return;
     }
     if (!videoPreviewObserver) {
@@ -762,7 +914,7 @@
           entries.forEach((entry) => {
             if (!entry.isIntersecting) return;
             videoPreviewObserver.unobserve(entry.target);
-            attach(entry.target);
+            attachVideoPreview(entry.target);
           });
         },
         { rootMargin: "300px 0px" }
@@ -1268,12 +1420,21 @@
   // Immersive chrome: tap toggles controls, horizontal swipe flips media,
   // downward swipe closes. Buttons/video keep their native behavior.
   let lbPointerStart = null;
+  const lbActivePointers = new Set();
   const lightboxEl = $("lightbox");
   lightboxEl.addEventListener("pointerdown", (e) => {
+    lbActivePointers.add(e.pointerId);
+    // A second finger means a pinch, which the browser handles. The tap and
+    // swipe gestures below must not also fire when the fingers lift.
+    if (lbActivePointers.size > 1) {
+      lbPointerStart = null;
+      return;
+    }
     if (e.target.closest("button, a, input, video")) return;
     lbPointerStart = { x: e.clientX, y: e.clientY, t: performance.now() };
   });
   lightboxEl.addEventListener("pointerup", (e) => {
+    lbActivePointers.delete(e.pointerId);
     if (!lbPointerStart) return;
     const start = lbPointerStart;
     lbPointerStart = null;
@@ -1288,7 +1449,8 @@
       closeLightbox();
     }
   });
-  lightboxEl.addEventListener("pointercancel", () => {
+  lightboxEl.addEventListener("pointercancel", (e) => {
+    lbActivePointers.delete(e.pointerId);
     lbPointerStart = null;
   });
 
@@ -1394,7 +1556,9 @@
     switchView("maintenance");
     pushRoute();
     const panel = $("update-panel");
-    if (panel) panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    if (panel) {
+      panel.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "nearest" });
+    }
   });
 
   $("btn-check-update").addEventListener("click", async () => {

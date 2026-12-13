@@ -22,7 +22,7 @@ try:
 except ImportError:  # pragma: no cover
     winreg = None  # type: ignore[assignment]
 
-from archiver.errors import ArchiveInUseError
+from archiver.errors import ArchiveInUseError, SettingsCorruptError
 
 APP_NAME = "XLikeArchiver"
 APP_TITLE = "X 点赞媒体归档器"
@@ -170,6 +170,7 @@ MEDIA_CONNECT_TIMEOUT_SECONDS = 20
 MEDIA_READ_TIMEOUT_SECONDS = 30
 MAX_MEDIA_BYTES = 2 * 1024 * 1024 * 1024
 MAX_BACKUPS = 10
+MAX_RESTORE_SNAPSHOTS = 5
 BACKUP_DIR_NAME = "backups"
 MAX_CONSECUTIVE_MEDIA_ACCESS_DENIED = 2
 DEFAULT_EARLY_STOP_CONSECUTIVE = 10
@@ -190,6 +191,14 @@ UPDATE_CHECK_TIMEOUT_SECONDS = 10
 DEFAULT_SETTINGS: dict[str, Any] = {
     "output_dir": "",
     "username": "",
+    "cookie_source": "manual",
+    "firefox_profile_path": "",
+    "firefox_account_id": "",
+    "firefox_account_screen_name": "",
+    "login_paused": False,
+    "login_pause_reason": "",
+    "login_paused_at": "",
+    "login_pause_fingerprint": "",
     "max_posts": str(DEFAULT_MAX_POSTS),
     "auto_enabled": False,
     "interval_minutes": DEFAULT_INTERVAL_MINUTES,
@@ -219,15 +228,65 @@ def app_path() -> Path:
     return APP_DIR
 
 
+def _settings_backup_path() -> Path:
+    """Return the last-known-good copy path for the current settings file.
+
+    Derived on every call rather than cached at import time so that a patched
+    SETTINGS_PATH (tests, alternate profiles) never writes the backup into the
+    real user data directory.
+    """
+    return SETTINGS_PATH.with_name(f"{SETTINGS_PATH.name}.bak")
+
+
+def _parse_settings_file(path: Path) -> dict[str, Any] | None:
+    """Parse one settings file, or return None when it does not exist."""
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise SettingsCorruptError(f"无法读取设置文件 {path.name}：{exc}") from exc
+    try:
+        raw = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise SettingsCorruptError(f"设置文件 {path.name} 已损坏：{exc}") from exc
+    if not isinstance(raw, dict):
+        raise SettingsCorruptError(f"设置文件 {path.name} 的顶层不是 JSON 对象。")
+    return raw
+
+
 def load_settings() -> dict[str, Any]:
-    """Load persisted settings merged with defaults."""
+    """Load persisted settings merged with defaults.
+
+    A missing file is a normal first run and yields the defaults. A file that
+    exists but cannot be parsed is never silently replaced with defaults: that
+    would drop the configured archive folder and turn the access password off
+    while the console keeps listening on the LAN. The last known-good copy is
+    used instead; with no usable copy the damaged file is left in place and
+    every call keeps failing, so the state can never degrade on its own.
+    """
     merged = dict(DEFAULT_SETTINGS)
     try:
-        raw = json.loads(SETTINGS_PATH.read_text(encoding="utf-8-sig"))
-        if isinstance(raw, dict):
-            merged.update(raw)
-    except (OSError, json.JSONDecodeError):
-        pass
+        raw = _parse_settings_file(SETTINGS_PATH)
+    except SettingsCorruptError as exc:
+        append_log_file(f"{exc} 正在尝试使用上一次成功保存的设置副本。")
+        try:
+            raw = _parse_settings_file(_settings_backup_path())
+        except SettingsCorruptError:
+            raw = None
+        if raw is None:
+            # The damaged file is deliberately not moved aside: removing it
+            # would make the next call see a missing file and fall back to
+            # defaults, which is exactly the silent downgrade being prevented.
+            fatal_message = (
+                f"设置文件 {SETTINGS_PATH} 已损坏且没有可用的备份副本，"
+                "已停止启动以免丢失归档目录与访问密码。请修复或删除该文件后重试。"
+            )
+            append_log_file(fatal_message)
+            raise SettingsCorruptError(fatal_message) from exc
+        append_log_file(f"已从 {_settings_backup_path().name} 恢复设置。")
+    if raw:
+        merged.update(raw)
     return merged
 
 
@@ -236,12 +295,19 @@ def write_settings_dict(data: dict[str, Any]) -> dict[str, Any]:
     app_path()
     merged = dict(DEFAULT_SETTINGS)
     merged.update(data)
+    payload = json.dumps(merged, ensure_ascii=False, indent=2)
     temporary = SETTINGS_PATH.with_suffix(".json.tmp")
-    temporary.write_text(
-        json.dumps(merged, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    temporary.write_text(payload, encoding="utf-8")
     temporary.replace(SETTINGS_PATH)
+    # Keep a last-known-good copy so a later corrupt settings.json can be
+    # recovered instead of degrading to insecure defaults.
+    backup_path = _settings_backup_path()
+    backup_temporary = backup_path.with_name(f"{backup_path.name}.tmp")
+    try:
+        backup_temporary.write_text(payload, encoding="utf-8")
+        backup_temporary.replace(backup_path)
+    except OSError:
+        backup_temporary.unlink(missing_ok=True)
     return merged
 
 
@@ -277,7 +343,10 @@ def verify_password(plain: str, stored_hash: str) -> bool:
     if len(parts) != 3 or parts[0] != "pbkdf2_sha256":
         return False
     _, salt, expected_hex = parts
-    derived = hashlib.pbkdf2_hmac("sha256", plain.encode("utf-8"), salt.encode("ascii"), 120_000)
+    # Must normalise exactly like hash_password does, otherwise a password that
+    # was saved with surrounding whitespace can never be entered the same way
+    # again and the login form shows only dots, so the cause is invisible.
+    derived = hashlib.pbkdf2_hmac("sha256", plain.strip().encode("utf-8"), salt.encode("ascii"), 120_000)
     return hmac.compare_digest(derived.hex(), expected_hex)
 
 

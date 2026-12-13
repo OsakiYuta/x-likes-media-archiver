@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from archiver.config import BACKUP_DIR_NAME, MAX_BACKUPS
+from archiver.config import BACKUP_DIR_NAME, MAX_BACKUPS, MAX_RESTORE_SNAPSHOTS
 from archiver.errors import ArchiveInUseError
 from archiver.parser import (
     ArchiveVerification,
@@ -232,6 +232,26 @@ class ArchiveDatabase:
         if not self.get_meta("archive_id"):
             self.set_meta("archive_id", uuid.uuid4().hex)
         self.connection.commit()
+
+    @classmethod
+    def open_existing(cls, output_dir: Path) -> "ArchiveDatabase":
+        """Open an already-initialised archive without re-running schema setup.
+
+        Schema creation, column migrations, index creation and the author
+        backfill are all write operations. Running them on a per-request path
+        contends with a sync worker for the write lock and re-scans every post
+        on each call, so single-row requests must skip them. The caller is
+        responsible for confirming the database file exists first.
+        """
+        instance = cls.__new__(cls)
+        instance.output_dir = output_dir
+        instance.path = output_dir / "x_likes_archive.db"
+        instance.connection = sqlite3.connect(instance.path)
+        instance.connection.execute("PRAGMA busy_timeout=5000")
+        instance.connection.execute("PRAGMA journal_mode=WAL")
+        instance.connection.execute("PRAGMA synchronous=NORMAL")
+        instance.connection.execute("PRAGMA foreign_keys=ON")
+        return instance
 
     def _ensure_column(self, table: str, name: str, definition: str) -> bool:
         columns = {row[1] for row in self.connection.execute(f"PRAGMA table_info({table})")}
@@ -1247,6 +1267,23 @@ def _next_backup_path(directory: Path, *, label: str = "") -> Path:
     return candidate
 
 
+def _prune_backups(output_dir: Path) -> None:
+    """Trim both backup families to their own caps, oldest first.
+
+    Restore snapshots are excluded from the regular rotation on purpose so a
+    backup run can never delete the safety net taken right before a restore.
+    They still need a cap of their own, otherwise every restore leaves another
+    full database copy behind forever.
+    """
+    backups = list_backups(output_dir)
+    regular = [path for path in backups if "_before_restore" not in path.name]
+    snapshots = [path for path in backups if "_before_restore" in path.name]
+    for path in regular[: max(0, len(regular) - MAX_BACKUPS)]:
+        path.unlink(missing_ok=True)
+    for path in snapshots[: max(0, len(snapshots) - MAX_RESTORE_SNAPSHOTS)]:
+        path.unlink(missing_ok=True)
+
+
 def backup_database(output_dir: Path) -> Path:
     """Copy the archive database into the backups folder, keeping the newest MAX_BACKUPS."""
     database_path = output_dir / "x_likes_archive.db"
@@ -1272,9 +1309,7 @@ def backup_database(output_dir: Path) -> Path:
                 raise
         finally:
             source.close()
-        rotation = [path for path in list_backups(output_dir) if "_before_restore" not in path.name]
-        while len(rotation) > MAX_BACKUPS:
-            rotation.pop(0).unlink(missing_ok=True)
+        _prune_backups(output_dir)
         return target
 
 
@@ -1341,6 +1376,7 @@ def restore_database(output_dir: Path, backup_path: Path) -> None:
             for suffix in ("-wal", "-shm"):
                 (output_dir / f"x_likes_archive.db{suffix}").unlink(missing_ok=True)
             staging.replace(target)
+            _prune_backups(output_dir)
         finally:
             staging.unlink(missing_ok=True)
 

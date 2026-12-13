@@ -10,11 +10,16 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from archiver.browser import import_cookie_header_with_meta
+from archiver.browser import import_cookie_header_with_meta, verify_firefox_login
 from archiver.config import DEFAULT_EARLY_STOP_CONSECUTIVE, DEFAULT_MAX_POSTS, append_log_file
 from archiver.downloader import retry_failed_media
 from archiver.engine import LikesArchiver
-from archiver.errors import DownloadCancelled, RiskControlError
+from archiver.errors import (
+    DownloadCancelled,
+    LoginRequiredError,
+    RiskControlError,
+)
+from archiver.firefox_cookies import FirefoxCookieError, read_firefox_session
 from archiver.storage import backup_database, restore_database, verify_local_archive
 
 
@@ -74,6 +79,9 @@ def run_worker_cli(action: str) -> int:
             early_stop = int(payload.get("early_stop_consecutive", DEFAULT_EARLY_STOP_CONSECUTIVE))
             proxy_url = str(payload.get("proxy_url") or "")
             user_agent = str(payload.get("user_agent") or "")
+            cookie_source = str(payload.get("cookie_source") or "manual")
+            firefox_profile_path = str(payload.get("firefox_profile_path") or "")
+            firefox_account_id = str(payload.get("firefox_account_id") or "")
             archiver = LikesArchiver(
                 output_dir,
                 username,
@@ -84,6 +92,9 @@ def run_worker_cli(action: str) -> int:
                 early_stop_consecutive=early_stop,
                 proxy_url=proxy_url,
                 user_agent=user_agent,
+                cookie_source=cookie_source,
+                firefox_profile_path=firefox_profile_path,
+                firefox_expected_user_id=firefox_account_id,
             )
             archiver_ref.append(archiver)
             archiver.run(automatic=automatic)
@@ -93,6 +104,9 @@ def run_worker_cli(action: str) -> int:
                     "cancelled": archiver.cancelled.is_set(),
                     "early_stopped": archiver.last_early_stopped,
                     "detected_user_agent": archiver.detected_user_agent,
+                    "firefox_user_id": archiver.firefox_user_id,
+                    "firefox_screen_name": archiver.detected_screen_name
+                    or (archiver.username if archiver.cookie_source == "firefox" else ""),
                 },
             )
             return 0
@@ -105,6 +119,30 @@ def run_worker_cli(action: str) -> int:
                 cookie_text, username, _log, proxy_url=proxy_url
             )
             _emit("result", data={"count": count, "detected_user_agent": detected_ua})
+            return 0
+
+        if action == "verify_firefox":
+            profile_path = str(payload.get("firefox_profile_path") or "")
+            username = str(payload.get("username") or "")
+            proxy_url = str(payload.get("proxy_url") or "")
+            session = read_firefox_session(profile_path)
+            _log(f"Firefox profile：{session.profile_dir}（UID {session.user_id}）")
+            try:
+                screen_name, detected_ua = verify_firefox_login(
+                    session, username, _log, proxy_url=proxy_url
+                )
+            except LoginRequiredError as exc:
+                # A failed verification is a configuration problem, not an X
+                # risk signal, so it must not pause automatic archiving.
+                raise RuntimeError(str(exc)) from exc
+            _emit(
+                "result",
+                data={
+                    "screen_name": screen_name,
+                    "user_id": session.user_id,
+                    "detected_user_agent": detected_ua,
+                },
+            )
             return 0
 
         if action == "retry_failed":
@@ -150,6 +188,23 @@ def run_worker_cli(action: str) -> int:
     except DownloadCancelled as exc:
         _emit("cancelled", message=str(exc))
         return 0
+    except (LoginRequiredError, FirefoxCookieError) as exc:
+        archiver = archiver_ref[0] if archiver_ref else None
+        if archiver is not None and archiver.cookie_source == "firefox":
+            _emit(
+                "login_expired",
+                message=str(exc),
+                data={
+                    "fingerprint": archiver.firefox_fingerprint,
+                    "profile_path": archiver.firefox_profile_path,
+                },
+            )
+            return 2
+        if isinstance(exc, RiskControlError):
+            _emit("risk_control", message=str(exc))
+            return 2
+        _emit("error", message=str(exc))
+        return 1
     except RiskControlError as exc:
         _emit("risk_control", message=str(exc))
         return 2

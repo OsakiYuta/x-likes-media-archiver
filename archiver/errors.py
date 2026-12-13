@@ -12,6 +12,15 @@ class ArchiveInUseError(RuntimeError):
     """Raised when another copy of the app owns the selected archive."""
 
 
+class SettingsCorruptError(RuntimeError):
+    """Raised when settings.json exists but cannot be parsed and no backup is usable.
+
+    Deliberately fatal: falling back to defaults would silently drop the
+    configured archive folder and disable the access password while the console
+    keeps listening on the LAN.
+    """
+
+
 class RiskControlError(RuntimeError):
     """Raised when X signals the account may be challenged, limited, or blocked.
 
@@ -43,6 +52,19 @@ class AccessDeniedError(RiskControlError):
 class LikesDataUnavailableError(RiskControlError):
     def __init__(self, message: str = "点赞数据解析异常，可能是验证页或接口变更。已停止以保护账号。"):
         super().__init__(message)
+
+
+class SessionUnavailableError(RuntimeError):
+    """Raised when the page opened but never rendered a signed-in timeline.
+
+    Deliberately outside RiskControlError: a dead session is not a risk-control
+    signal, so a Firefox-backed run can re-read cookies and retry without
+    pausing automatic archiving as if X had rate-limited the account.
+    """
+
+
+class FirefoxAccountMismatchError(RuntimeError):
+    """Raised when the Firefox session belongs to a different X account."""
 
 
 class DownloadCancelled(RuntimeError):

@@ -17,8 +17,9 @@ except ImportError:  # pragma: no cover
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
-from archiver.config import NAVIGATION_TIMEOUT_MS, PROFILE_DIR, SCROLL_STEP_DELAY_MS
+from archiver.config import NAVIGATION_TIMEOUT_MS, PROFILE_DIR, SCROLL_STEP_DELAY_MS, app_path
 from archiver.errors import LoginRequiredError, looks_like_challenge
+from archiver.firefox_cookies import FirefoxSession
 
 HTTP_ONLY_COOKIES = frozenset({"auth_token", "kdt", "_twitter_sess"})
 REALISTIC_VIEWPORTS = (
@@ -204,22 +205,22 @@ def extract_user_agent(page: Any) -> str:
 def detect_login_state(page: Any) -> str:
     """Classify the loaded X page as 'logged-in', 'logged-out', or 'unknown'.
 
-    A signed-in X page renders the primary navigation column and the account
-    menu trigger. When the session is dead the shell still loads, but those
-    markers never appear and no timeline request is issued at all — which looks
-    identical to an empty Likes list unless the DOM is inspected.
+    X's current front end strips data-testid attributes from the DOM, so the
+    classification leans on framework-independent signals: the side-nav
+    avatar image, the compose link, and the login entry point. When the
+    session is dead the shell still loads, but those markers never appear
+    and no timeline request is issued at all — which looks identical to an
+    empty Likes list unless the DOM is inspected.
     """
     script = """
     () => {
-      const nav = document.querySelector('[data-testid="AppTabBar_Home_Link"]');
-      const account = document.querySelector('[data-testid="SideNav_AccountSwitcher_Button"]');
-      const login = document.querySelector('[data-testid="loginButton"], a[href="/login"]');
-      const primaryColumn = document.querySelector('[data-testid="primaryColumn"]');
+      const q = (selector) => Boolean(document.querySelector(selector));
       return {
-        nav: Boolean(nav),
-        account: Boolean(account),
-        login: Boolean(login),
-        column: Boolean(primaryColumn),
+        account: q('[data-testid="SideNav_AccountSwitcher_Button"]'),
+        avatar: q('header[role="banner"] img[src*="profile_images"]'),
+        compose: q('a[href="/compose/post"], a[href^="/compose/tweet"]'),
+        login: q('[data-testid="loginButton"], a[href="/login"], a[href^="/i/flow/login"]'),
+        column: q('[data-testid="primaryColumn"], main[role="main"]'),
       };
     }
     """
@@ -229,9 +230,10 @@ def detect_login_state(page: Any) -> str:
         return "unknown"
     if not isinstance(probe, dict):
         return "unknown"
-    if probe.get("login") and not probe.get("account"):
+    signed_in = bool(probe.get("account") or probe.get("avatar") or probe.get("compose"))
+    if probe.get("login") and not signed_in:
         return "logged-out"
-    if probe.get("nav") and probe.get("account"):
+    if signed_in:
         return "logged-in"
     if probe.get("column"):
         return "shell-only"
@@ -282,6 +284,186 @@ def human_scroll_step(page: Any, wait_fn: Callable[[int], bool]) -> bool:
     return wait_fn(random.randint(*SCROLL_STEP_DELAY_MS))
 
 
+def read_signed_in_handle(page: Any) -> str:
+    """Return the handle of the signed-in account, or an empty string."""
+    script = """
+    () => {
+      const nonHandles = new Set([
+        'i', 'home', 'explore', 'notifications', 'messages',
+        'settings', 'search', 'compose', 'jobs', 'bookmarks',
+        'communities', 'lists', 'premium', 'grok', 'tos',
+        'privacy', 'logout', 'login',
+      ]);
+      const extractFromHref = (href) => {
+        if (!href) return '';
+        const path = href.split('?')[0].split('#')[0];
+        const parts = path.split('/').filter(Boolean);
+        if (parts.length !== 1) return '';
+        const seg = parts[0];
+        if (!/^[A-Za-z0-9_]{1,15}$/.test(seg) || nonHandles.has(seg.toLowerCase())) return '';
+        return seg;
+      };
+      const link = document.querySelector('[data-testid="AppTabBar_Profile_Link"]');
+      if (link) {
+        const seg = extractFromHref(link.getAttribute('href') || '');
+        if (seg) return '/' + seg;
+      }
+      const bannerAvatar = document.querySelector(
+        'header[role="banner"] a[href^="/"] img[src*="profile_images"]'
+      );
+      const avatarAnchor = bannerAvatar ? bannerAvatar.closest('a[href^="/"]') : null;
+      if (avatarAnchor) {
+        const seg = extractFromHref(avatarAnchor.getAttribute('href') || '');
+        if (seg) return '/' + seg;
+      }
+      const switcher = document.querySelector('[data-testid="SideNav_AccountSwitcher_Button"]');
+      const bannerButtons = switcher
+        ? [switcher]
+        : Array.from(document.querySelectorAll('header[role="banner"] button'));
+      for (const btn of bannerButtons) {
+        if (!switcher && !btn.querySelector('img[src*="profile_images"]')) continue;
+        const text = btn.textContent || '';
+        const match = text.match(/@([A-Za-z0-9_]{1,15})\\b/);
+        if (match) return '/' + match[1];
+      }
+      const navLinks = document.querySelectorAll('header[role="banner"] nav a[href^="/"]');
+      for (const navLink of navLinks) {
+        const seg = extractFromHref(navLink.getAttribute('href') || '');
+        if (seg) return '/' + seg;
+      }
+      return '';
+    }
+    """
+    try:
+        handle = page.evaluate(script)
+    except Exception:
+        return ""
+    return str(handle or "").strip().strip("/").lstrip("@").split("/")[0].lower()
+
+
+def install_session_cookies(context: Any, cookies: list[dict[str, Any]]) -> None:
+    """Replace the app profile's cookies with a fresh Firefox-backed session."""
+    context.clear_cookies()
+    if cookies:
+        context.add_cookies(cookies)
+
+
+def describe_login_page(page: Any) -> str:
+    """Return a short, cookie-free description of the current X page."""
+    url = title = html = ""
+    try:
+        url = str(page.url or "")
+    except Exception:
+        pass
+    try:
+        title = str(page.title() or "")
+    except Exception:
+        pass
+    try:
+        html = str(page.content() or "")
+    except Exception:
+        pass
+    try:
+        state = detect_login_state(page)
+    except Exception:
+        state = "unknown"
+    lowered = html.lower()
+    return (
+        f"URL={url[:140]}；诊断={state}；标题={title[:80]}；"
+        f"HTML={len(html)} 字节；登录入口={'/i/flow/login' in lowered or 'loginbutton' in lowered}；"
+        f"账号字段={'\"screen_name\"' in lowered}"
+    )
+
+
+def capture_login_diagnostic(page: Any, log: Callable[[str], None]) -> None:
+    """Log the page state and keep one screenshot for support diagnosis."""
+    log(describe_login_page(page))
+    try:
+        target = app_path() / "login-diagnostic.png"
+        page.screenshot(path=str(target), full_page=False)
+        log(f"登录诊断截图：{target}")
+    except Exception as exc:
+        log(f"登录诊断截图失败：{exc}")
+
+
+def _apply_cookies_and_verify(
+    cookies: list[dict[str, Any]],
+    username: str,
+    log: Callable[[str], None],
+    *,
+    proxy_url: str = "",
+    source_label: str = "Cookie",
+) -> tuple[int, str, str]:
+    """Persist cookies into the app profile and verify the signed-in account.
+
+    Returns (cookie count, detected user agent, detected handle). The previous
+    session is restored when verification fails, so a bad profile can never
+    silently replace a working login.
+    """
+    log(f"已读取 {len(cookies)} 条 Cookie，正在写入本程序会话…")
+    detected_ua = ""
+    detected_handle = ""
+    with sync_playwright() as playwright:
+        target = launch_x_browser(playwright, headless=True, proxy_url=proxy_url)
+        previous_cookies: list[dict[str, Any]] = []
+        snapshot_taken = False
+        committed = False
+        try:
+            previous_cookies = target.cookies()
+            snapshot_taken = True
+            target.clear_cookies()
+            target.add_cookies(cookies)
+            log("已写入，正在打开 x.com 验证登录状态…")
+            page = target.pages[0] if target.pages else target.new_page()
+            page.goto("https://x.com/home", wait_until="domcontentloaded", timeout=NAVIGATION_TIMEOUT_MS * 2)
+            page.wait_for_timeout(3_500)
+            detected_ua = extract_user_agent(page)
+            if looks_like_challenge(page.url):
+                raise LoginRequiredError(
+                    f"{source_label}已写入但 x.com 仍未识别为登录状态。"
+                    "请在 Firefox 或浏览器中确认 x.com 处于已登录状态后重试。"
+                )
+            detected_handle = read_signed_in_handle(page)
+            if not detected_handle:
+                # X's heavy client shell sometimes needs another beat before the
+                # side-nav profile link exists.
+                page.wait_for_timeout(3_000)
+                detected_handle = read_signed_in_handle(page)
+            if detected_handle and detected_handle != username.lower():
+                raise LoginRequiredError(
+                    f"当前登录的是 @{detected_handle}，与配置的 @{username} 不一致。"
+                    "请确认读取的是正确账号的登录态。"
+                )
+            if not detected_handle:
+                capture_login_diagnostic(page, log)
+                raise LoginRequiredError(
+                    "无法读取当前登录账号，无法确认会话归属。"
+                    "为避免使用错误账号，本次操作已取消，请稍后重试。"
+                )
+            log(f"正在打开 @{username} 的点赞页验证读取权限…")
+            page.goto(
+                f"https://x.com/{username}/likes",
+                wait_until="domcontentloaded",
+                timeout=NAVIGATION_TIMEOUT_MS * 2,
+            )
+            page.wait_for_timeout(2_000)
+            if looks_like_challenge(page.url):
+                raise LoginRequiredError(
+                    "登录有效但点赞页无法访问。请确认账号与用户名正确。"
+                )
+            committed = True
+        finally:
+            if not committed and snapshot_taken:
+                try:
+                    target.clear_cookies()
+                    if previous_cookies:
+                        target.add_cookies(previous_cookies)
+                except Exception as exc:
+                    log(f"无法自动还原原有登录会话：{exc}")
+            target.close()
+    return len(cookies), detected_ua, detected_handle
+
+
 def import_cookie_header_with_meta(
     text: str,
     username: str,
@@ -303,67 +485,38 @@ def import_cookie_header_with_meta(
         raise LoginRequiredError(
             "粘贴的内容里没有 ct0（X 的防伪 Cookie）。请复制完整的 Cookie 请求头，不要只复制其中一段。"
         )
-    log(f"解析到 {len(cookies)} 条 Cookie，正在写入本程序会话…")
-    detected_ua = ""
-    with sync_playwright() as playwright:
-        target = launch_x_browser(playwright, headless=True, proxy_url=proxy_url)
-        previous_cookies: list[dict[str, Any]] = []
-        snapshot_taken = False
-        committed = False
-        try:
-            previous_cookies = target.cookies()
-            snapshot_taken = True
-            target.clear_cookies()
-            target.add_cookies(cookies)
-            log("已写入，正在打开 x.com 验证登录状态…")
-            page = target.pages[0] if target.pages else target.new_page()
-            page.goto("https://x.com/home", wait_until="domcontentloaded", timeout=NAVIGATION_TIMEOUT_MS * 2)
-            page.wait_for_timeout(2_500)
-            detected_ua = extract_user_agent(page)
-            if looks_like_challenge(page.url):
-                raise LoginRequiredError(
-                    "Cookie 已写入但 x.com 仍未识别为登录状态。"
-                    "请回到浏览器确认 x.com 处于已登录状态，然后重新复制 Cookie 再导入。"
-                )
-            if username:
-                handle = page.evaluate(
-                    "() => { const link = document.querySelector"
-                    "('[data-testid=\"AppTabBar_Profile_Link\"]');"
-                    " return link ? (link.getAttribute('href') || '') : ''; }"
-                )
-                normalized = str(handle or "").strip("/").split("/")[0].lower()
-                if normalized and normalized != username.lower():
-                    raise LoginRequiredError(
-                        f"导入的 Cookie 属于账号 @{normalized}，与当前填写的 @{username} 不一致。"
-                        f"请确认复制的是 @{username} 已登录浏览器里的 Cookie。"
-                    )
-                if not normalized:
-                    raise LoginRequiredError(
-                        "无法读取当前登录账号，无法确认 Cookie 是否属于填写的用户名。"
-                        "为避免写入错误会话，本次导入已取消，请稍后重试。"
-                    )
-                log(f"正在打开 @{username} 的点赞页验证读取权限…")
-                page.goto(
-                    f"https://x.com/{username}/likes",
-                    wait_until="domcontentloaded",
-                    timeout=NAVIGATION_TIMEOUT_MS * 2,
-                )
-                page.wait_for_timeout(2_000)
-                if looks_like_challenge(page.url):
-                    raise LoginRequiredError(
-                        "登录有效但点赞页无法访问。请确认账号与用户名正确。"
-                    )
-            committed = True
-        finally:
-            if not committed and snapshot_taken:
-                try:
-                    target.clear_cookies()
-                    if previous_cookies:
-                        target.add_cookies(previous_cookies)
-                except Exception as exc:
-                    log(f"无法自动还原原有登录会话：{exc}")
-            target.close()
-    return len(cookies), detected_ua
+    count, detected_ua, _ = _apply_cookies_and_verify(
+        cookies,
+        username,
+        log,
+        proxy_url=proxy_url,
+        source_label="Cookie",
+    )
+    return count, detected_ua
+
+
+def verify_firefox_login(
+    session: FirefoxSession,
+    username: str,
+    log: Callable[[str], None],
+    *,
+    proxy_url: str = "",
+) -> tuple[str, str]:
+    """Store a Firefox session in the app profile and verify its account.
+
+    Returns (detected handle, detected user agent).
+    """
+    username = username.lstrip("@").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_]{1,15}", username):
+        raise ValueError("请输入要核验的 X 用户名（不带 @）。")
+    _, detected_ua, detected_handle = _apply_cookies_and_verify(
+        session.playwright_cookies(),
+        username,
+        log,
+        proxy_url=proxy_url,
+        source_label="Firefox 登录态",
+    )
+    return detected_handle, detected_ua
 
 
 def import_cookie_header(

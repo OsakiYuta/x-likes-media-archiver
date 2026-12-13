@@ -37,9 +37,15 @@ from archiver.notifier import send_webhook_notification
 from archiver.startup import read_autostart_state, set_autostart
 from archiver.storage import ensure_database_upgraded, read_archive_insights
 from archiver.updater import UpdateChecker
+from archiver.firefox_cookies import (
+    FirefoxCookieError,
+    read_firefox_session,
+    resolve_profile_dir,
+)
 
 SCHEDULER_TICK_SECONDS = 15
 SUBPROCESS_GRACE_SECONDS = 15
+LOGIN_WATCH_INTERVAL_SECONDS = 60
 
 
 def _parse_hhmm(text: str, default_minutes: int) -> int:
@@ -119,6 +125,8 @@ class ArchiverService:
         self._last_task_summary: dict[str, Any] | None = None
         self._update_checker = UpdateChecker(current_version=__version__)
         self._update_thread: threading.Thread | None = None
+        self._cookie_source_error = ""
+        self._login_watch: dict[str, Any] | None = None
 
         if self._settings.get("output_dir"):
             ensure_database_upgraded(Path(str(self._settings["output_dir"])))
@@ -128,7 +136,20 @@ class ArchiverService:
         except Exception as exc:
             append_log_file(f"开机启动状态同步失败：{exc}")
 
-        if self._settings.get("auto_enabled") and not self._settings.get("risk_paused"):
+        self._validate_cookie_source_unlocked(announce=True)
+        firefox_mode = str(self._settings.get("cookie_source") or "manual") == "firefox"
+        if firefox_mode and (self._settings.get("login_paused") or self._cookie_source_error):
+            self._login_watch = {
+                "fingerprint": str(self._settings.get("login_pause_fingerprint") or ""),
+                "last_checked": 0.0,
+                "error": "",
+            }
+        if (
+            self._settings.get("auto_enabled")
+            and not self._settings.get("risk_paused")
+            and not self._settings.get("login_paused")
+            and not self._cookie_source_error
+        ):
             self._schedule_next_unlocked()
 
         if start_scheduler:
@@ -194,6 +215,8 @@ class ArchiverService:
         with self._lock:
             data = dict(self._settings)
         data["has_password"] = bool(data.pop("access_password_hash", ""))
+        data.pop("firefox_account_id", None)
+        data.pop("login_pause_fingerprint", None)
         autostart = read_autostart_state()
         data["autostart_registered"] = bool(autostart.get("registered"))
         data["autostart_enabled"] = bool(data.get("autostart_enabled"))
@@ -222,11 +245,118 @@ class ArchiverService:
                 self._settings = update_settings({"autostart_enabled": bool(enabled)})
         return ok, message
 
+    def _validate_cookie_source_unlocked(self, *, announce: bool = False) -> None:
+        """Validate the Firefox source without launching a browser."""
+        source = str(self._settings.get("cookie_source") or "manual")
+        if source != "firefox":
+            self._cookie_source_error = ""
+            return
+        try:
+            session = read_firefox_session(str(self._settings.get("firefox_profile_path") or ""))
+        except FirefoxCookieError as exc:
+            message = str(exc)
+            if message != self._cookie_source_error:
+                append_log_file(f"Firefox 登录来源不可用：{message}")
+            self._cookie_source_error = message
+            return
+        bound_id = str(self._settings.get("firefox_account_id") or "")
+        bound_name = str(self._settings.get("firefox_account_screen_name") or "")
+        if bound_id and session.user_id != bound_id:
+            message = (
+                f"Firefox profile 当前登录账号（UID {session.user_id}）与已绑定账号"
+                f"@{bound_name or '未知'}（UID {bound_id}）不一致，已拒绝归档。"
+            )
+            if message != self._cookie_source_error:
+                append_log_file(f"Firefox 登录来源不可用：{message}")
+            self._cookie_source_error = message
+            return
+        recovered = bool(self._cookie_source_error)
+        self._cookie_source_error = ""
+        if not (announce or recovered):
+            return
+        if bound_name:
+            append_log_file(
+                f"登录来源：Firefox profile {session.profile_dir}；"
+                f"登录账号 @{bound_name}（UID {session.user_id}，twid 校验通过）。"
+            )
+        else:
+            append_log_file(
+                f"登录来源：Firefox profile {session.profile_dir}；"
+                "尚未绑定账号，首次同步或手动校验后绑定。"
+            )
+
+    def _arm_login_watch_unlocked(self, fingerprint: str) -> None:
+        self._login_watch = {
+            "fingerprint": str(fingerprint or ""),
+            "last_checked": 0.0,
+            "error": "",
+        }
+
+    def _check_login_watch_unlocked(self) -> None:
+        """Recover automatically once the Firefox profile has a usable session.
+
+        Polling the cookie database is cheap and silent; a full request is only
+        made again after the token fingerprint actually changes, so a failed
+        login never turns into a 3-minute retry loop against X.
+        """
+        if self._login_watch is None:
+            return
+        now = time.monotonic()
+        if now - float(self._login_watch.get("last_checked") or 0.0) < LOGIN_WATCH_INTERVAL_SECONDS:
+            return
+        self._login_watch["last_checked"] = now
+        path = str(self._settings.get("firefox_profile_path") or "")
+        try:
+            session = read_firefox_session(path)
+        except FirefoxCookieError as exc:
+            message = str(exc)
+            if message != self._login_watch.get("error"):
+                self._login_watch["error"] = message
+                self._append_log(f"等待 Firefox 登录态恢复：{message}")
+            return
+        same_fingerprint = session.fingerprint == self._login_watch.get("fingerprint")
+        expected_id = str(self._settings.get("firefox_account_id") or "")
+        if expected_id and session.user_id != expected_id:
+            bound_name = str(self._settings.get("firefox_account_screen_name") or "")
+            mismatch_key = f"{session.fingerprint}:{session.user_id}"
+            if self._login_watch.get("error") != mismatch_key:
+                self._login_watch["error"] = mismatch_key
+                self._append_log(
+                    f"Firefox 已重新登录，但账号（UID {session.user_id}）与绑定账号"
+                    f"@{bound_name or '未知'} 不一致，仍需人工处理。"
+                )
+            self._login_watch["fingerprint"] = session.fingerprint
+            return
+        if same_fingerprint:
+            if self._settings.get("login_paused") or not self._cookie_source_error:
+                return
+        if self._settings.get("login_paused"):
+            self._append_log("检测到 Firefox 登录态已更新，正在恢复自动同步。")
+            self._settings = update_settings(
+                {
+                    "login_paused": False,
+                    "login_pause_reason": "",
+                    "login_paused_at": "",
+                    "login_pause_fingerprint": "",
+                }
+            )
+        else:
+            self._append_log("Firefox 登录来源已恢复。")
+        self._cookie_source_error = ""
+        self._login_watch = None
+        if self._settings.get("auto_enabled") and not self._settings.get("risk_paused"):
+            self.next_auto_run = datetime.now()
+        else:
+            self._append_log("自动同步当前为关闭状态；可手动开始同步。")
+        self._broadcast("status", self.status_snapshot())
+
     def update_user_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
         clean: dict[str, Any] = {}
         allowed = {
             "output_dir",
             "username",
+            "cookie_source",
+            "firefox_profile_path",
             "max_posts",
             "auto_enabled",
             "interval_minutes",
@@ -249,6 +379,13 @@ class ArchiverService:
                 clean[key] = str(value or "").strip().lstrip("@")
             elif key == "output_dir":
                 clean[key] = str(value or "").strip()
+            elif key == "cookie_source":
+                source = str(value or "manual").strip().lower()
+                if source not in {"manual", "firefox"}:
+                    raise ValueError("登录来源只能是手动导入 Cookie 或 Firefox。")
+                clean[key] = source
+            elif key == "firefox_profile_path":
+                clean[key] = str(value or "").strip().strip('"')
             elif key == "max_posts":
                 parsed = int(value)
                 if parsed < 0:
@@ -288,6 +425,34 @@ class ArchiverService:
                 clean["access_password_hash"] = hash_password(pwd)
 
         with self._lock:
+            previous = dict(self._settings)
+            candidate = dict(previous)
+            candidate.update(clean)
+            if str(candidate.get("cookie_source") or "manual") == "firefox":
+                try:
+                    resolve_profile_dir(str(candidate.get("firefox_profile_path") or ""))
+                except FirefoxCookieError as exc:
+                    raise ValueError(str(exc)) from exc
+            configuration_changed = False
+            if "cookie_source" in clean and clean["cookie_source"] != str(
+                previous.get("cookie_source") or "manual"
+            ):
+                configuration_changed = True
+            if "username" in clean and clean["username"] != str(previous.get("username") or ""):
+                clean["firefox_account_id"] = ""
+                clean["firefox_account_screen_name"] = ""
+                configuration_changed = True
+            if "firefox_profile_path" in clean and clean["firefox_profile_path"] != str(
+                previous.get("firefox_profile_path") or ""
+            ):
+                clean["firefox_account_id"] = ""
+                clean["firefox_account_screen_name"] = ""
+                configuration_changed = True
+            if configuration_changed:
+                clean["login_paused"] = False
+                clean["login_pause_reason"] = ""
+                clean["login_paused_at"] = ""
+                clean["login_pause_fingerprint"] = ""
             merged = update_settings(clean)
             if merged.get("auto_enabled"):
                 if not merged.get("output_dir") or not merged.get("username"):
@@ -298,9 +463,25 @@ class ArchiverService:
                         {"risk_paused": False, "risk_pause_reason": "", "risk_paused_at": ""}
                     )
             self._settings = merged
+            if configuration_changed:
+                self._login_watch = None
+            self._validate_cookie_source_unlocked(announce=configuration_changed)
+            if (
+                self._cookie_source_error
+                and str(merged.get("cookie_source") or "manual") == "firefox"
+                and self._login_watch is None
+            ):
+                self._arm_login_watch_unlocked(
+                    str(merged.get("login_pause_fingerprint") or "")
+                )
             if merged.get("output_dir"):
                 ensure_database_upgraded(Path(str(merged["output_dir"])))
-            if merged.get("auto_enabled") and not merged.get("risk_paused"):
+            if (
+                merged.get("auto_enabled")
+                and not merged.get("risk_paused")
+                and not merged.get("login_paused")
+                and not self._cookie_source_error
+            ):
                 self._schedule_next_unlocked()
             else:
                 self.next_auto_run = None
@@ -310,9 +491,22 @@ class ArchiverService:
     def clear_risk_pause(self) -> dict[str, Any]:
         with self._lock:
             self._settings = update_settings(
-                {"risk_paused": False, "risk_pause_reason": "", "risk_paused_at": ""}
+                {
+                    "risk_paused": False,
+                    "risk_pause_reason": "",
+                    "risk_paused_at": "",
+                    "login_paused": False,
+                    "login_pause_reason": "",
+                    "login_paused_at": "",
+                    "login_pause_fingerprint": "",
+                }
             )
-            if self._settings.get("auto_enabled"):
+            self._login_watch = None
+            if (
+                self._settings.get("auto_enabled")
+                and not self._settings.get("login_paused")
+                and not self._cookie_source_error
+            ):
                 self._schedule_next_unlocked()
         self._append_log("已手动解除风控暂停告警。")
         self._broadcast("status", self.status_snapshot())
@@ -326,10 +520,17 @@ class ArchiverService:
                 shutil.rmtree(PROFILE_DIR, ignore_errors=False)
             self._settings = update_settings({"auto_enabled": False})
             self.next_auto_run = None
-        self._append_log("已清除本机 X 登录会话，并关闭自动同步。")
+            firefox_mode = str(self._settings.get("cookie_source") or "manual") == "firefox"
+        if firefox_mode:
+            self._append_log("已清除本机 X 登录会话，并关闭自动同步；Firefox profile 未做任何修改。")
+        else:
+            self._append_log("已清除本机 X 登录会话，并关闭自动同步。")
         self._broadcast("status", self.status_snapshot())
 
     def has_browser_session(self) -> bool:
+        with self._lock:
+            if str(self._settings.get("cookie_source") or "manual") == "firefox":
+                return bool(self._settings.get("firefox_profile_path")) and not self._cookie_source_error
         return PROFILE_DIR.exists() and any(PROFILE_DIR.iterdir())
 
     def status_snapshot(self) -> dict[str, Any]:
@@ -349,6 +550,10 @@ class ArchiverService:
             )
             logs = list(self._logs)
             last_summary = dict(self._last_task_summary) if self._last_task_summary else None
+            if str(settings.get("cookie_source") or "manual") == "firefox":
+                has_session = bool(settings.get("firefox_profile_path")) and not self._cookie_source_error
+            else:
+                has_session = PROFILE_DIR.exists() and any(PROFILE_DIR.iterdir())
 
         insights = (
             read_archive_insights(output_dir, include_authors=False)
@@ -360,13 +565,20 @@ class ArchiverService:
             "update": self._update_checker.snapshot(),
             "busy": active is not None,
             "active_task": active,
-            "has_session": self.has_browser_session(),
+            "has_session": has_session,
             "auto_enabled": bool(settings.get("auto_enabled")),
             "next_auto_run": next_run_iso,
             "in_quiet_hours": in_quiet,
             "risk_paused": bool(settings.get("risk_paused")),
             "risk_pause_reason": settings.get("risk_pause_reason") or "",
             "risk_paused_at": settings.get("risk_paused_at") or "",
+            "login_source": str(settings.get("cookie_source") or "manual"),
+            "firefox_profile_path": settings.get("firefox_profile_path") or "",
+            "firefox_account_screen_name": settings.get("firefox_account_screen_name") or "",
+            "cookie_source_error": self._cookie_source_error,
+            "login_paused": bool(settings.get("login_paused")),
+            "login_pause_reason": settings.get("login_pause_reason") or "",
+            "login_paused_at": settings.get("login_paused_at") or "",
             "last_summary": last_summary,
             "insights": insights,
             "logs": logs,
@@ -425,7 +637,14 @@ class ArchiverService:
         with self._lock:
             if self._active_task is not None:
                 return
+            if self._login_watch is not None:
+                self._check_login_watch_unlocked()
+                return
+            if self._settings.get("login_paused"):
+                return
             if not self._settings.get("auto_enabled") or self._settings.get("risk_paused"):
+                return
+            if self._cookie_source_error:
                 return
             if self.next_auto_run is None:
                 self._schedule_next_unlocked()
@@ -458,9 +677,17 @@ class ArchiverService:
                     ),
                     "proxy_url": str(self._settings.get("proxy_url") or ""),
                     "user_agent": str(self._settings.get("last_user_agent") or ""),
+                    **self._cookie_source_payload_unlocked(),
                 },
                 automatic=True,
             )
+
+    def _cookie_source_payload_unlocked(self) -> dict[str, str]:
+        return {
+            "cookie_source": str(self._settings.get("cookie_source") or "manual"),
+            "firefox_profile_path": str(self._settings.get("firefox_profile_path") or ""),
+            "firefox_account_id": str(self._settings.get("firefox_account_id") or ""),
+        }
 
     def start_sync(self, *, mode: str = "incremental", max_posts: int | None = None) -> dict[str, Any]:
         with self._lock:
@@ -469,13 +696,19 @@ class ArchiverService:
             username = str(settings.get("username") or "").strip()
             if not output_dir or not username:
                 raise ValueError("请先配置归档目录与 X 用户名。")
+            if (
+                str(settings.get("cookie_source") or "manual") == "firefox"
+                and self._cookie_source_error
+                and not settings.get("login_paused")
+            ):
+                raise ValueError(self._cookie_source_error)
             resolved_max = (
                 int(max_posts)
                 if max_posts is not None
                 else int(settings.get("max_posts") or DEFAULT_MAX_POSTS)
             )
             label = "深度补扫" if mode == "deep" else "手动增量同步"
-            return self._start_task_unlocked(
+            task = self._start_task_unlocked(
                 "sync",
                 label,
                 {
@@ -489,6 +722,42 @@ class ArchiverService:
                     ),
                     "proxy_url": str(settings.get("proxy_url") or ""),
                     "user_agent": str(settings.get("last_user_agent") or ""),
+                    **self._cookie_source_payload_unlocked(),
+                },
+                automatic=False,
+            )
+            if settings.get("login_paused"):
+                self._settings = update_settings(
+                    {
+                        "login_paused": False,
+                        "login_pause_reason": "",
+                        "login_paused_at": "",
+                        "login_pause_fingerprint": "",
+                    }
+                )
+                self._login_watch = None
+                self._broadcast("status", self.status_snapshot())
+            return task
+
+    def start_verify_firefox(self) -> dict[str, Any]:
+        with self._lock:
+            settings = dict(self._settings)
+            if str(settings.get("cookie_source") or "manual") != "firefox":
+                raise ValueError("请先把登录来源切换为 Firefox。")
+            username = str(settings.get("username") or "").strip()
+            if not username:
+                raise ValueError("请先填写 X 用户名再校验 Firefox 登录态。")
+            try:
+                resolve_profile_dir(str(settings.get("firefox_profile_path") or ""))
+            except FirefoxCookieError as exc:
+                raise ValueError(str(exc)) from exc
+            return self._start_task_unlocked(
+                "verify_firefox",
+                "校验 Firefox 登录",
+                {
+                    "firefox_profile_path": str(settings.get("firefox_profile_path") or ""),
+                    "username": username,
+                    "proxy_url": str(settings.get("proxy_url") or ""),
                 },
                 automatic=False,
             )
@@ -674,7 +943,7 @@ class ArchiverService:
                 msg_type = msg.get("type")
                 if msg_type == "log":
                     self._append_log(str(msg.get("message") or ""), persist=False)
-                elif msg_type in {"result", "risk_control", "cancelled", "error"}:
+                elif msg_type in {"result", "risk_control", "login_expired", "cancelled", "error"}:
                     final_event = msg
 
             exit_code = proc.wait()
@@ -713,7 +982,41 @@ class ArchiverService:
                 ua = str(data.get("detected_user_agent") or "").strip()
                 if ua and ua != self._settings.get("last_user_agent"):
                     self._settings = update_settings({"last_user_agent": ua})
-                if action == "import_cookie" and self._settings.get("risk_paused"):
+                firefox_mode = str(self._settings.get("cookie_source") or "manual") == "firefox"
+                if firefox_mode and action in {"sync", "verify_firefox"}:
+                    screen_name = (
+                        str(data.get("screen_name") or data.get("firefox_screen_name") or "")
+                        .strip()
+                        .lstrip("@")
+                    )
+                    user_id = str(data.get("user_id") or data.get("firefox_user_id") or "").strip()
+                    if screen_name and user_id:
+                        patch: dict[str, Any] = {}
+                        if str(self._settings.get("firefox_account_id") or "") != user_id:
+                            patch["firefox_account_id"] = user_id
+                        if (
+                            str(self._settings.get("firefox_account_screen_name") or "")
+                            != screen_name
+                        ):
+                            patch["firefox_account_screen_name"] = screen_name
+                        if patch:
+                            self._settings = update_settings(patch)
+                            self._append_log(
+                                f"已绑定 Firefox 登录账号：@{screen_name}（UID {user_id}）。"
+                            )
+                    self._cookie_source_error = ""
+                    if self._settings.get("login_paused"):
+                        self._settings = update_settings(
+                            {
+                                "login_paused": False,
+                                "login_pause_reason": "",
+                                "login_paused_at": "",
+                                "login_pause_fingerprint": "",
+                            }
+                        )
+                        self._login_watch = None
+                        self._append_log("Firefox 登录态已恢复，登录暂停已解除。")
+                if action in {"import_cookie", "verify_firefox"} and self._settings.get("risk_paused"):
                     self._settings = update_settings(
                         {"risk_paused": False, "risk_pause_reason": "", "risk_paused_at": ""}
                     )
@@ -724,8 +1027,44 @@ class ArchiverService:
                     "data": data,
                     "finished_at": datetime.now(timezone.utc).isoformat(),
                 }
-                if self._settings.get("auto_enabled") and not self._settings.get("risk_paused"):
+                if (
+                    self._settings.get("auto_enabled")
+                    and not self._settings.get("risk_paused")
+                    and not self._settings.get("login_paused")
+                    and not self._cookie_source_error
+                ):
                     self._schedule_next_unlocked()
+
+            elif event_type == "login_expired":
+                reason = str(event.get("message") or "Firefox 登录态已失效")
+                now_iso = datetime.now(timezone.utc).isoformat()
+                fingerprint = str((event.get("data") or {}).get("fingerprint") or "")
+                self._settings = update_settings(
+                    {
+                        "login_paused": True,
+                        "login_pause_reason": reason,
+                        "login_paused_at": now_iso,
+                        "login_pause_fingerprint": fingerprint,
+                    }
+                )
+                self.next_auto_run = None
+                self._arm_login_watch_unlocked(fingerprint)
+                self._last_task_summary = {
+                    "action": action,
+                    "label": task_info["label"],
+                    "outcome": "login_expired",
+                    "message": reason,
+                    "finished_at": now_iso,
+                }
+                webhook_url = str(self._settings.get("webhook_url") or "").strip()
+                webhook_events = set(self._settings.get("webhook_events") or [])
+                if webhook_url and "error" in webhook_events:
+                    webhook_to_send = (
+                        webhook_url,
+                        "error",
+                        "X 点赞归档器需要重新登录",
+                        f"{reason}\n自动同步已暂停；检测到 Firefox 重新登录后会自动恢复。",
+                    )
 
             elif event_type == "risk_control":
                 reason = str(event.get("message") or "触发 X 风控限制")
@@ -764,7 +1103,12 @@ class ArchiverService:
                     "message": str(event.get("message") or "已取消"),
                     "finished_at": datetime.now(timezone.utc).isoformat(),
                 }
-                if self._settings.get("auto_enabled") and not self._settings.get("risk_paused"):
+                if (
+                    self._settings.get("auto_enabled")
+                    and not self._settings.get("risk_paused")
+                    and not self._settings.get("login_paused")
+                    and not self._cookie_source_error
+                ):
                     self._schedule_next_unlocked()
 
             else:
@@ -776,7 +1120,18 @@ class ArchiverService:
                     "message": reason,
                     "finished_at": datetime.now(timezone.utc).isoformat(),
                 }
-                if self._settings.get("auto_enabled") and not self._settings.get("risk_paused"):
+                if str(self._settings.get("cookie_source") or "manual") == "firefox":
+                    self._validate_cookie_source_unlocked()
+                    if self._cookie_source_error and self._login_watch is None:
+                        self._arm_login_watch_unlocked(
+                            str(self._settings.get("login_pause_fingerprint") or "")
+                        )
+                if (
+                    self._settings.get("auto_enabled")
+                    and not self._settings.get("risk_paused")
+                    and not self._settings.get("login_paused")
+                    and not self._cookie_source_error
+                ):
                     self._schedule_next_unlocked()
                 webhook_url = str(self._settings.get("webhook_url") or "").strip()
                 webhook_events = set(self._settings.get("webhook_events") or [])
@@ -791,6 +1146,11 @@ class ArchiverService:
 
         if event_type == "risk_control":
             self._append_log(f"风控熔断：{event.get('message')} — 已立即暂停自动同步！")
+        elif event_type == "login_expired":
+            self._append_log(
+                f"登录态失效：{event.get('message')} — 已暂停自动同步，"
+                "等待 Firefox 重新登录后自动恢复。"
+            )
         elif event_type == "error":
             self._append_log(f"{task_info['label']}失败：{event.get('message')}")
         elif event_type == "cancelled":
